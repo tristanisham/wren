@@ -26,7 +26,7 @@ type VM struct {
 	resolve func(importer, name string) string
 
 	classes map[classKey]*Class
-	methods map[methodKey]Func
+	methods map[methodKey]binding
 
 	callHandles map[string]*vm.Handle
 	handles     map[*Handle]struct{} // handles to release in Close
@@ -117,7 +117,7 @@ func NewWithContext(ctx context.Context, opts ...Option) *VM {
 		out:         os.Stdout,
 		resolve:     DefaultResolve,
 		classes:     map[classKey]*Class{},
-		methods:     map[methodKey]Func{},
+		methods:     map[methodKey]binding{},
 		callHandles: map[string]*vm.Handle{},
 		handles:     map[*Handle]struct{}{},
 	}

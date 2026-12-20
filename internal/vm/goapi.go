@@ -4,6 +4,7 @@ package vm
 // None of these exist in the C implementation.
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 )
@@ -14,6 +15,12 @@ import (
 func (vm *VM) SetSlotNewForeignValue(slot, classSlot int, v any) {
 	vm.SetSlotNewForeign(slot, classSlot, 0)
 	vm.slot(slot).asForeign().value = v
+}
+
+// IsSlotForeignClass reports whether slot holds a foreign class.
+func (vm *VM) IsSlotForeignClass(slot int) bool {
+	v := *vm.slot(slot)
+	return v.isClass() && v.asClass().numFields == -1
 }
 
 // GetSlotForeignValue returns the Go value held by the foreign object in
@@ -154,6 +161,9 @@ func (c *fromGo) value(v any, depth int) (Value, error) {
 	case float64:
 		return numVal(x), nil
 	case int:
+		if !ExactInt64(int64(x)) {
+			return nullVal, inexact(x)
+		}
 		return numVal(float64(x)), nil
 	case string:
 		return newStringVal(c.vm, x), nil
@@ -175,8 +185,14 @@ func (c *fromGo) value(v any, depth int) (Value, error) {
 	case reflect.Bool:
 		return boolVal(rv.Bool()), nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if !ExactInt64(rv.Int()) {
+			return nullVal, inexact(v)
+		}
 		return numVal(float64(rv.Int())), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if !ExactUint64(rv.Uint()) {
+			return nullVal, inexact(v)
+		}
 		return numVal(float64(rv.Uint())), nil
 	case reflect.Float32, reflect.Float64:
 		return numVal(rv.Float()), nil
@@ -218,4 +234,29 @@ func (c *fromGo) value(v any, depth int) (Value, error) {
 		return objVal(m), nil
 	}
 	return nullVal, fmt.Errorf("cannot convert %T to a Wren value", v)
+}
+
+// ErrNotRepresentable is returned when a number cannot be converted without
+// changing its value: a Go integer that a Wren number (a float64) cannot
+// hold exactly, or a Wren number that does not fit the Go type asked for.
+var ErrNotRepresentable = errors.New("wren: number not representable")
+
+func inexact(x any) error {
+	return fmt.Errorf("%w: %v (%T) is not exactly representable as a Wren number", ErrNotRepresentable, x, x)
+}
+
+// ExactInt64 reports whether float64 holds i exactly: always for
+// |i| <= 2^53, and above that only for multiples of a high enough power
+// of two.
+func ExactInt64(i int64) bool {
+	f := float64(i)
+	// float64(i) rounds to 2^63 for i near MaxInt64, which int64 cannot
+	// hold; converting it back would be implementation-defined.
+	return f < 0x1p63 && int64(f) == i
+}
+
+// ExactUint64 is ExactInt64 for unsigned integers.
+func ExactUint64(u uint64) bool {
+	f := float64(u)
+	return f < 0x1p64 && uint64(f) == u
 }

@@ -41,7 +41,7 @@
 //	Wren                       Go
 //	null                       nil
 //	true, false                bool
-//	numbers                    float64 (from Go: any integer or float type)
+//	numbers                    float64 (from Go: any Number, exactly; see below)
 //	strings                    string (from Go: string or []byte)
 //	List                       []any (from Go: any slice or array)
 //	Map                        map[any]any (from Go: any map)
@@ -53,6 +53,27 @@
 // from Go must convert to null, booleans, numbers, strings or handles to
 // classes or ranges. To create a foreign object from Go, pass or return an
 // Instance.
+//
+// # Numbers
+//
+// Wren numbers are float64s, which hold integers exactly only up to 2^53
+// (and larger ones that are multiples of a high enough power of two). Go
+// integers are converted exactly or not at all: an int64 or uint64 that a
+// float64 cannot hold is an error wrapping ErrNotRepresentable, wherever Go
+// values become Wren values. The generic functions ToNumber, FromNumber and
+// Arg, and the generic methods VM.VariableNumber, Handle.CallNumber,
+// Slots.Number and Slots.SetNumber, convert between Wren numbers and any Go
+// Number type with the same checks, so a Wren 1.5 or 300 is an error as an
+// int or an int8 rather than a silently wrong value.
+//
+// # The slot API
+//
+// For code that wants to avoid converting and copying whole values, Slots is
+// the low-level API of Wren's C embedding interface: numbered slots holding
+// Wren values, lists and maps used in place, and calls set up slot by slot.
+// Class.RawNew and Class.RawMethods implement foreign classes and methods on
+// slots, and VM.Slots gives the slots outside of them. The two APIs can be
+// mixed, in one class and across calls; handles work with both.
 //
 // # Implementation
 //

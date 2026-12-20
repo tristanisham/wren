@@ -70,6 +70,22 @@ build uses (`src/embed.go`).
   message, so Wren code can catch them with `Fiber.try`; if nothing catches
   it, the `*RuntimeError` unwraps to the original Go error (`errors.Is`).
 * Output keeps NUL bytes (the C API cuts strings at the first NUL).
+* **Numbers and generics** (this branch requires Go 1.27, for generic
+  methods): `Number` is any Go integer or float type. Go integers become
+  Wren numbers only if a float64 holds them exactly, so an `int64` above 2^53
+  that would be rounded is an error (`ErrNotRepresentable`) instead of a
+  silently different number. `ToNumber`, `FromNumber` and `Arg` (functions)
+  and `VM.VariableNumber`, `Handle.CallNumber`, `Slots.Number` and
+  `Slots.SetNumber` (generic methods) convert with these checks in both
+  directions: a Wren `1.5` or `300` is an error as an `int` or `int8`.
+  Wren itself still has only float64 numbers; Wren code cannot compute with
+  integers above 2^53 exactly, as in C Wren.
+* **Raw slot API** (optional): `VM.Slots()` returns a `*Slots` mirroring the
+  C API's slot functions (`Ensure`, `Float64`, `SetString`, `ListElement`,
+  `SetMapValue`, `Handle`, `Call`, ...), and `Class.RawNew` /
+  `Class.RawMethods` implement foreign classes and methods on slots. Lists
+  and maps are used in place instead of copied. Unlike C, a slot index past
+  `Count` or a value of the wrong type panics instead of reading garbage.
 
 ### Engine changes from the 1:1 branch
 
