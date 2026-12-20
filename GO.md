@@ -1,0 +1,108 @@
+# Wren in pure Go
+
+This branch adds a pure Go (no cgo) implementation of Wren 0.4.0 next to the
+C sources. It is a function-for-function port of the C VM: the same
+single-pass compiler, bytecode, opcodes, core library, error messages and
+embedding API, with each `wrenXxx(vm, ...)` function becoming a method
+`vm.Xxx(...)` on `*wren.VM`.
+
+```go
+import "github.com/tristanisham/wren"
+
+var config wren.Configuration
+wren.InitConfiguration(&config)
+config.WriteFn = func(vm *wren.VM, text string) { fmt.Print(text) }
+vm := wren.NewVM(&config)
+defer vm.Free()
+vm.Interpret("main", `System.print("Hello from Wren")`)
+```
+
+The Wren-language half of the core library (`src/vm/wren_core.wren`) and the
+optional `meta` and `random` modules are embedded from the same files the C
+build uses.
+
+## Layout
+
+| Go file | C source |
+| --- | --- |
+| `wren.go` | `wren.h`, public API in `wren_vm.c` |
+| `vm.go` | `wren_vm.c` (interpreter loop, fibers, modules) |
+| `compiler.go` | `wren_compiler.c` |
+| `core.go` | `wren_core.c`, `wren_primitive.c` |
+| `value.go` | `wren_value.c` |
+| `utils.go` | `wren_utils.c` |
+| `gc.go` | mark phase of `wren_vm.c` / `wren_value.c` |
+| `debug.go` | `wren_debug.c` (stack traces) |
+| `opt_meta.go`, `opt_random.go` | `src/optional/` |
+| `num.go` | C library behavior (`%.14g`, `strtod`, `strtoll`, casts) |
+| `libm.go`, `libm_data.go` | glibc's `exp`, `log`, `log2`, `pow` (see below) |
+| `libm_trig.go` | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` (see below) |
+| `cmd/wren_test` | `test/main.c`, `test/test.c`, `test/api/*.c` |
+
+## Testing
+
+```sh
+go test ./...                                 # runs the whole official suite
+go build -o bin/wren_test_go ./cmd/wren_test
+python3 util/test.py --suffix _go             # the upstream harness
+```
+
+Both report 866 tests / 3861 expectations passing, the same as the C build.
+`go test` also runs `libm_test.go`, which checks the math functions against
+6300 results recorded from glibc (`testdata/libm_glibc.txt`).
+
+## Math functions
+
+C Wren calls the platform libm, which on x86-64 Linux is glibc. Go's `math`
+package uses other algorithms, and because Wren prints 14 significant digits,
+last-bit differences do show (in a 20000-line sweep printing every math
+method, 2584 lines differed with Go's `math`). So the port does not use
+`math` for these:
+
+* `exp`, `log`, `log2`, `pow` are ported from Arm optimized-routines
+  (MIT licensed; glibc uses the same code and tables), with every fused
+  multiply-add placed as in glibc's x86-64 FMA build, read from its
+  disassembly. They match glibc bit for bit on every input tested, including
+  the hard cases where glibc's result is not correctly rounded.
+* `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` are computed correctly
+  rounded (double-double evaluation with a rounding test, falling back to
+  `math/big`). glibc's versions are correctly rounded for about 99.9% of
+  random inputs, so they agree except where glibc is off by one ulp.
+* `cbrt` still uses Go's `math.Cbrt`. glibc's `cbrt` is not correctly rounded
+  (in about half of all cases), and its algorithm is only available under the
+  LGPL, so it is not ported; `cbrt` results can differ in the last digit.
+* `sqrt`, `floor`, `ceil`, `round`, `%` and the like are exact in both.
+
+With this, the sweep above differs only in 63 `cbrt` lines. NaN bit
+patterns, which Wren can observe through map keys, follow glibc too.
+
+The functions follow glibc's FMA code path, which glibc picks on CPUs with
+FMA and AVX2. A C build on an older CPU, or with another libm (macOS,
+Windows, musl), prints what that libm computes instead.
+
+## Where it differs from the C implementation
+
+* **Memory** is managed by the Go garbage collector. `ReallocateFn` is
+  accepted but never called. Wren's mark phase is kept only to decide when
+  foreign objects are finalized, so `System.gc()` / `CollectGarbage()`
+  finalize unreachable foreign objects exactly as before. Collections that
+  the C VM starts automatically happen at points decided by an approximate
+  byte count, so *automatic* finalization timing can differ.
+* **Strings**: Go strings replace `const char*`. Values the C API passes to
+  the host as C strings (write, error messages) are still cut at the first
+  NUL byte, but `GetSlotString` returns the whole Go string.
+* **NULL results** from `resolveModuleFn` / `loadModuleFn` are an extra
+  `ok bool` return value.
+* **Foreign data** is a `[]byte` of the requested size instead of `void*`.
+* **Platform behavior**: the port reproduces x86-64 Linux/glibc results:
+  number-to-uint32 casts, shifts by 32 or more (the count is masked to 5
+  bits), `%.14g` formatting, `strtod` range errors, glibc's `rand()` for
+  `Random.new(seed)`, and the math functions described above, with the
+  exception of `cbrt` and the rare inputs where glibc's trigonometric
+  functions are not correctly rounded.
+* **`System.clock`** uses `getrusage` (process CPU time, like `clock()`) on
+  Linux, macOS and the BSDs. Other platforms report the time since the VM
+  was created.
+* **Speed**: on the bundled benchmarks it is about 1.5–3x slower than the C
+  build. The correctly rounded trigonometric functions take about 55–100 ns
+  per call, against about 8 ns for Go's `math.Sin`.

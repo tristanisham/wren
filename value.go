@@ -1,0 +1,883 @@
+package wren
+
+import (
+	"math"
+)
+
+// This file is a port of wren_value.h / wren_value.c.
+//
+// The C implementation stores every value in a single NaN-tagged 64-bit word.
+// Go's garbage collector cannot see pointers hidden inside integers, so a
+// Value here is a small struct: the NaN-tagged bits for numbers and the
+// singleton values (null, true, false, undefined), plus an interface holding
+// the object pointer for heap objects. Keeping the exact NaN-tagged bit
+// patterns for non-object values means hashing, identity and map ordering
+// behave exactly like the reference C build (which uses NaN tagging).
+
+const (
+	signBit uint64 = 1 << 63
+	qnan    uint64 = 0x7ffc000000000000
+
+	tagNaN       = 0
+	tagNull      = 1
+	tagFalse     = 2
+	tagTrue      = 3
+	tagUndefined = 4
+
+	maskTag = 7
+
+	nullBits      = qnan | tagNull
+	falseBits     = qnan | tagFalse
+	trueBits      = qnan | tagTrue
+	undefinedBits = qnan | tagUndefined
+	objBits       = qnan | signBit
+)
+
+// Value is any Wren value.
+type Value struct {
+	obj  Object
+	bits uint64
+}
+
+var (
+	nullVal      = Value{bits: nullBits}
+	falseVal     = Value{bits: falseBits}
+	trueVal      = Value{bits: trueBits}
+	undefinedVal = Value{bits: undefinedBits}
+)
+
+// ObjType identifies the kind of a heap object.
+type ObjType int
+
+const (
+	objClass ObjType = iota
+	objClosure
+	objFiber
+	objFn
+	objForeign
+	objInstance
+	objList
+	objMap
+	objModule
+	objRange
+	objString
+	objUpvalue
+)
+
+// Obj is the header shared by every heap-allocated object.
+type Obj struct {
+	classObj *ObjClass
+	// mark is the GC epoch in which this object was last reached. It is used
+	// only to decide which foreign objects to finalize; memory itself is
+	// managed by the Go runtime.
+	mark uint32
+}
+
+// Object is implemented by every heap object type.
+type Object interface {
+	header() *Obj
+	objType() ObjType
+}
+
+func (o *Obj) header() *Obj { return o }
+
+func numVal(n float64) Value { return Value{bits: math.Float64bits(n)} }
+func objVal(o Object) Value  { return Value{obj: o, bits: objBits} }
+func boolVal(b bool) Value {
+	if b {
+		return trueVal
+	}
+	return falseVal
+}
+
+func (v Value) isNum() bool       { return v.bits&qnan != qnan }
+func (v Value) isObj() bool       { return v.obj != nil }
+func (v Value) isFalse() bool     { return v.bits == falseBits }
+func (v Value) isNull() bool      { return v.bits == nullBits }
+func (v Value) isUndefined() bool { return v.bits == undefinedBits }
+func (v Value) isBool() bool      { return v.bits == trueBits || v.bits == falseBits }
+func (v Value) asBool() bool      { return v.bits == trueBits }
+func (v Value) asNum() float64    { return math.Float64frombits(v.bits) }
+func (v Value) tag() int          { return int(v.bits & maskTag) }
+
+func (v Value) isClass() bool    { _, ok := v.obj.(*ObjClass); return ok }
+func (v Value) isClosure() bool  { _, ok := v.obj.(*ObjClosure); return ok }
+func (v Value) isFiber() bool    { _, ok := v.obj.(*ObjFiber); return ok }
+func (v Value) isFn() bool       { _, ok := v.obj.(*ObjFn); return ok }
+func (v Value) isForeign() bool  { _, ok := v.obj.(*ObjForeign); return ok }
+func (v Value) isInstance() bool { _, ok := v.obj.(*ObjInstance); return ok }
+func (v Value) isList() bool     { _, ok := v.obj.(*ObjList); return ok }
+func (v Value) isMap() bool      { _, ok := v.obj.(*ObjMap); return ok }
+func (v Value) isRange() bool    { _, ok := v.obj.(*ObjRange); return ok }
+func (v Value) isString() bool   { _, ok := v.obj.(*ObjString); return ok }
+
+func (v Value) asClass() *ObjClass       { return v.obj.(*ObjClass) }
+func (v Value) asClosure() *ObjClosure   { return v.obj.(*ObjClosure) }
+func (v Value) asFiber() *ObjFiber       { return v.obj.(*ObjFiber) }
+func (v Value) asFn() *ObjFn             { return v.obj.(*ObjFn) }
+func (v Value) asForeign() *ObjForeign   { return v.obj.(*ObjForeign) }
+func (v Value) asInstance() *ObjInstance { return v.obj.(*ObjInstance) }
+func (v Value) asList() *ObjList         { return v.obj.(*ObjList) }
+func (v Value) asMap() *ObjMap           { return v.obj.(*ObjMap) }
+func (v Value) asModule() *ObjModule     { return v.obj.(*ObjModule) }
+func (v Value) asRange() *ObjRange       { return v.obj.(*ObjRange) }
+func (v Value) asString() *ObjString     { return v.obj.(*ObjString) }
+func (v Value) asCString() string        { return v.obj.(*ObjString).value }
+
+func isFalsyValue(v Value) bool { return v.bits == falseBits || v.bits == nullBits }
+
+// ObjString is an immutable string of bytes (usually, but not necessarily,
+// UTF-8).
+type ObjString struct {
+	Obj
+	value string
+	hash  uint32
+}
+
+func (*ObjString) objType() ObjType { return objString }
+
+// ObjUpvalue is a variable captured by a closure. While open, value points
+// at the stack slot; once closed it points at closed.
+type ObjUpvalue struct {
+	Obj
+	value  *Value
+	closed Value
+	next   *ObjUpvalue
+	// slot is the index of the captured stack slot while the upvalue is open.
+	slot int
+}
+
+func (*ObjUpvalue) objType() ObjType { return objUpvalue }
+
+// Primitive is a built-in method implemented in Go that operates directly on
+// the fiber's stack.
+type Primitive func(vm *VM, args []Value) bool
+
+// FnDebug holds debug information for a compiled function.
+type FnDebug struct {
+	name        string
+	sourceLines []int
+}
+
+// ObjModule is a loaded module and its top-level variables.
+type ObjModule struct {
+	Obj
+	variables     []Value
+	variableNames SymbolTable
+	name          *ObjString // nil for the core module.
+}
+
+func (*ObjModule) objType() ObjType { return objModule }
+
+// ObjFn is a compiled function: bytecode plus constants.
+type ObjFn struct {
+	Obj
+	code        []byte
+	constants   []Value
+	module      *ObjModule
+	maxSlots    int
+	numUpvalues int
+	arity       int
+	debug       *FnDebug
+}
+
+func (*ObjFn) objType() ObjType { return objFn }
+
+// ObjClosure is a function together with its captured upvalues.
+type ObjClosure struct {
+	Obj
+	fn       *ObjFn
+	upvalues []*ObjUpvalue
+}
+
+func (*ObjClosure) objType() ObjType { return objClosure }
+
+// CallFrame is one activation record on a fiber's call stack.
+type CallFrame struct {
+	ip         int
+	closure    *ObjClosure
+	stackStart int
+}
+
+// FiberState tracks how a fiber was invoked.
+type FiberState int
+
+const (
+	fiberTry FiberState = iota
+	fiberRoot
+	fiberOther
+)
+
+// ObjFiber is a coroutine: its own value stack and call frames.
+type ObjFiber struct {
+	Obj
+	stack        []Value
+	stackTop     int
+	frames       []CallFrame
+	numFrames    int
+	openUpvalues *ObjUpvalue
+	caller       *ObjFiber
+	error        Value
+	state        FiberState
+}
+
+func (*ObjFiber) objType() ObjType { return objFiber }
+
+// MethodType is the kind of implementation behind a method slot.
+type MethodType int
+
+const (
+	methodPrimitive MethodType = iota
+	methodFunctionCall
+	methodForeign
+	methodBlock
+	methodNone
+)
+
+// Method is an entry in a class's method table.
+type Method struct {
+	typ       MethodType
+	primitive Primitive
+	foreign   ForeignMethodFn
+	finalizer FinalizerFn
+	closure   *ObjClosure
+}
+
+// ObjClass is a class (including metaclasses).
+type ObjClass struct {
+	Obj
+	superclass *ObjClass
+	numFields  int
+	methods    []Method
+	name       *ObjString
+	attributes Value
+}
+
+func (*ObjClass) objType() ObjType { return objClass }
+
+// ObjForeign is an instance of a foreign class. Its data is owned by the
+// host application.
+type ObjForeign struct {
+	Obj
+	data []byte
+}
+
+func (*ObjForeign) objType() ObjType { return objForeign }
+
+// ObjInstance is an instance of a Wren class.
+type ObjInstance struct {
+	Obj
+	fields []Value
+}
+
+func (*ObjInstance) objType() ObjType { return objInstance }
+
+// ObjList is a growable list of values.
+type ObjList struct {
+	Obj
+	elements []Value
+}
+
+func (*ObjList) objType() ObjType { return objList }
+
+// MapEntry is one slot in a map's open-addressed hash table.
+type MapEntry struct {
+	key   Value
+	value Value
+}
+
+// ObjMap is a hash table using open addressing and linear probing, laid out
+// exactly like the C implementation so that iteration order matches.
+type ObjMap struct {
+	Obj
+	capacity uint32
+	count    uint32
+	entries  []MapEntry
+}
+
+func (*ObjMap) objType() ObjType { return objMap }
+
+// ObjRange is a numeric range.
+type ObjRange struct {
+	Obj
+	from        float64
+	to          float64
+	isInclusive bool
+}
+
+func (*ObjRange) objType() ObjType { return objRange }
+
+const (
+	minCapacity       = 16
+	growFactor        = 2
+	mapLoadPercent    = 75
+	initialCallFrames = 4
+)
+
+// Approximate sizes used for heap accounting (the trigger for finalizing
+// unreachable foreign objects). They mirror the C struct sizes on 64-bit.
+const (
+	sizeObj      = 24
+	sizeValue    = 8
+	sizeClass    = sizeObj + 48
+	sizeMethod   = 16
+	sizeClosure  = sizeObj + 8
+	sizeFiber    = sizeObj + 64
+	sizeFrame    = 24
+	sizeFn       = sizeObj + 72
+	sizeInstance = sizeObj
+	sizeList     = sizeObj + 16
+	sizeMap      = sizeObj + 16
+	sizeEntry    = 16
+	sizeModule   = sizeObj + 40
+	sizeRange    = sizeObj + 24
+	sizeString   = sizeObj + 8
+	sizeUpvalue  = sizeObj + 24
+	sizeForeign  = sizeObj
+)
+
+func newSingleClass(vm *VM, numFields int, name *ObjString) *ObjClass {
+	vm.bytesAllocated += sizeClass
+	return &ObjClass{numFields: numFields, name: name, attributes: nullVal}
+}
+
+func bindSuperclass(vm *VM, subclass, superclass *ObjClass) {
+	subclass.superclass = superclass
+
+	// Include the superclass in the total number of fields.
+	if subclass.numFields != -1 {
+		subclass.numFields += superclass.numFields
+	}
+
+	// Inherit methods from its superclass.
+	for i := 0; i < len(superclass.methods); i++ {
+		bindMethod(vm, subclass, i, superclass.methods[i])
+	}
+}
+
+func newClass(vm *VM, superclass *ObjClass, numFields int, name *ObjString) *ObjClass {
+	// Create the metaclass.
+	metaclassName := newString(vm, name.value+" metaclass")
+	metaclass := newSingleClass(vm, 0, metaclassName)
+	metaclass.classObj = vm.classClass
+
+	// Metaclasses always inherit Class and do not parallel the non-metaclass
+	// hierarchy.
+	bindSuperclass(vm, metaclass, vm.classClass)
+
+	classObj := newSingleClass(vm, numFields, name)
+	classObj.classObj = metaclass
+	bindSuperclass(vm, classObj, superclass)
+	return classObj
+}
+
+func bindMethod(vm *VM, classObj *ObjClass, symbol int, method Method) {
+	// Make sure the buffer is big enough to contain the symbol's index.
+	for symbol >= len(classObj.methods) {
+		classObj.methods = append(classObj.methods, Method{typ: methodNone})
+		vm.bytesAllocated += sizeMethod
+	}
+	classObj.methods[symbol] = method
+}
+
+func newClosure(vm *VM, fn *ObjFn) *ObjClosure {
+	vm.bytesAllocated += sizeClosure + 8*fn.numUpvalues
+	c := &ObjClosure{fn: fn}
+	c.classObj = vm.fnClass
+	if fn.numUpvalues > 0 {
+		c.upvalues = make([]*ObjUpvalue, fn.numUpvalues)
+	}
+	return c
+}
+
+func newFiber(vm *VM, closure *ObjClosure) *ObjFiber {
+	stackCapacity := 1
+	if closure != nil {
+		stackCapacity = powerOf2Ceil(closure.fn.maxSlots + 1)
+	}
+	vm.bytesAllocated += sizeFiber + initialCallFrames*sizeFrame + stackCapacity*sizeValue
+
+	fiber := &ObjFiber{
+		stack:  make([]Value, stackCapacity),
+		frames: make([]CallFrame, initialCallFrames),
+		error:  nullVal,
+		state:  fiberOther,
+	}
+	fiber.classObj = vm.fiberClass
+
+	if closure != nil {
+		// Initialize the first call frame.
+		appendCallFrame(fiber, closure, 0)
+
+		// The first slot always holds the closure.
+		fiber.stack[0] = objVal(closure)
+		fiber.stackTop = 1
+	}
+	return fiber
+}
+
+func appendCallFrame(fiber *ObjFiber, closure *ObjClosure, stackStart int) {
+	frame := &fiber.frames[fiber.numFrames]
+	fiber.numFrames++
+	frame.stackStart = stackStart
+	frame.closure = closure
+	frame.ip = 0
+}
+
+func (vm *VM) ensureStack(fiber *ObjFiber, needed int) {
+	if len(fiber.stack) >= needed {
+		return
+	}
+	capacity := powerOf2Ceil(needed)
+	vm.bytesAllocated += (capacity - len(fiber.stack)) * sizeValue
+
+	newStack := make([]Value, capacity)
+	copy(newStack, fiber.stack)
+	fiber.stack = newStack
+
+	// Open upvalues point directly into the stack; rebase them. Frames, the
+	// API stack and the stack top are indexes and need no fixing up.
+	for upvalue := fiber.openUpvalues; upvalue != nil; upvalue = upvalue.next {
+		upvalue.value = &fiber.stack[upvalue.slot]
+	}
+}
+
+func hasError(fiber *ObjFiber) bool { return !fiber.error.isNull() }
+
+func (vm *VM) newForeign(classObj *ObjClass, size int) *ObjForeign {
+	vm.bytesAllocated += sizeForeign + size
+	vm.maybeCollectForeign()
+	foreign := &ObjForeign{data: make([]byte, size)}
+	foreign.classObj = classObj
+	if classHasFinalizer(vm, classObj) {
+		vm.finalizable = append(vm.finalizable, foreign)
+	}
+	return foreign
+}
+
+func newFunction(vm *VM, module *ObjModule, maxSlots int) *ObjFn {
+	vm.bytesAllocated += sizeFn
+	fn := &ObjFn{module: module, maxSlots: maxSlots, debug: &FnDebug{}}
+	fn.classObj = vm.fnClass
+	return fn
+}
+
+func functionBindName(fn *ObjFn, name string) {
+	fn.debug.name = name
+}
+
+func newInstance(vm *VM, classObj *ObjClass) Value {
+	vm.bytesAllocated += sizeInstance + classObj.numFields*sizeValue
+	instance := &ObjInstance{}
+	instance.classObj = classObj
+	if classObj.numFields > 0 {
+		instance.fields = make([]Value, classObj.numFields)
+		for i := range instance.fields {
+			instance.fields[i] = nullVal
+		}
+	}
+	return objVal(instance)
+}
+
+func newList(vm *VM, numElements int) *ObjList {
+	vm.bytesAllocated += sizeList + numElements*sizeValue
+	list := &ObjList{}
+	list.classObj = vm.listClass
+	if numElements > 0 {
+		list.elements = make([]Value, numElements)
+	}
+	return list
+}
+
+func listAppend(vm *VM, list *ObjList, value Value) {
+	if len(list.elements) == cap(list.elements) {
+		vm.bytesAllocated += (len(list.elements) + 1) * sizeValue
+	}
+	list.elements = append(list.elements, value)
+}
+
+func listInsert(vm *VM, list *ObjList, value Value, index int) {
+	listAppend(vm, list, nullVal)
+	// Shift the existing elements down.
+	copy(list.elements[index+1:], list.elements[index:len(list.elements)-1])
+	list.elements[index] = value
+}
+
+func listIndexOf(list *ObjList, value Value) int {
+	for i, item := range list.elements {
+		if valuesEqual(item, value) {
+			return i
+		}
+	}
+	return -1
+}
+
+func listRemoveAt(list *ObjList, index int) Value {
+	removed := list.elements[index]
+	n := len(list.elements)
+	copy(list.elements[index:], list.elements[index+1:])
+	// Clear the vacated slot so the removed value is not kept alive.
+	list.elements[n-1] = Value{}
+	list.elements = list.elements[:n-1]
+	return removed
+}
+
+func newMap(vm *VM) *ObjMap {
+	vm.bytesAllocated += sizeMap
+	m := &ObjMap{}
+	m.classObj = vm.mapClass
+	return m
+}
+
+func hashBits(hash uint64) uint32 {
+	// From v8's ComputeLongHash() which in turn cites:
+	// Thomas Wang, Integer Hash Functions.
+	hash = ^hash + (hash << 18)
+	hash = hash ^ (hash >> 31)
+	hash = hash * 21
+	hash = hash ^ (hash >> 11)
+	hash = hash + (hash << 6)
+	hash = hash ^ (hash >> 22)
+	return uint32(hash & 0x3fffffff)
+}
+
+func hashNumber(num float64) uint32 { return hashBits(math.Float64bits(num)) }
+
+func hashObject(object Object) uint32 {
+	switch o := object.(type) {
+	case *ObjClass:
+		// Classes just use their name.
+		return hashObject(o.name)
+	case *ObjFn:
+		// Allow bare (non-closure) functions so that we can use a map to find
+		// existing constants in a function's constant table.
+		return hashNumber(float64(o.arity)) ^ hashNumber(float64(len(o.code)))
+	case *ObjRange:
+		return hashNumber(o.from) ^ hashNumber(o.to)
+	case *ObjString:
+		return o.hash
+	}
+	panic("Only immutable objects can be hashed.")
+}
+
+func hashValue(value Value) uint32 {
+	if value.obj != nil {
+		return hashObject(value.obj)
+	}
+	return hashBits(value.bits)
+}
+
+// findEntry looks for an entry with key in entries. Returns the index of the
+// entry and whether it was found. If not found, the index is where the key
+// should be inserted (or -1 if the map is empty).
+func findEntry(entries []MapEntry, capacity uint32, key Value) (int, bool) {
+	if capacity == 0 {
+		return -1, false
+	}
+
+	startIndex := hashValue(key) % capacity
+	index := startIndex
+	tombstone := -1
+
+	for {
+		entry := &entries[index]
+		if entry.key.isUndefined() {
+			// If we found an empty slot, the key is not in the table. If we
+			// found a slot that contains a deleted key, we have to keep
+			// looking.
+			if entry.value.isFalse() {
+				// We found an empty slot.
+				if tombstone != -1 {
+					return tombstone, false
+				}
+				return int(index), false
+			}
+			// We found a tombstone.
+			if tombstone == -1 {
+				tombstone = int(index)
+			}
+		} else if valuesEqual(entry.key, key) {
+			return int(index), true
+		}
+
+		index = (index + 1) % capacity
+		if index == startIndex {
+			break
+		}
+	}
+
+	return tombstone, false
+}
+
+func insertEntry(entries []MapEntry, capacity uint32, key, value Value) bool {
+	index, found := findEntry(entries, capacity, key)
+	entries[index].value = value
+	if found {
+		return false
+	}
+	entries[index].key = key
+	return true
+}
+
+func resizeMap(vm *VM, m *ObjMap, capacity uint32) {
+	vm.bytesAllocated += int(capacity) * sizeEntry
+	entries := make([]MapEntry, capacity)
+	for i := range entries {
+		entries[i].key = undefinedVal
+		entries[i].value = falseVal
+	}
+
+	// Re-add the existing entries.
+	for i := uint32(0); i < m.capacity; i++ {
+		entry := &m.entries[i]
+		if entry.key.isUndefined() {
+			continue
+		}
+		insertEntry(entries, capacity, entry.key, entry.value)
+	}
+
+	m.entries = entries
+	m.capacity = capacity
+}
+
+func mapGet(m *ObjMap, key Value) Value {
+	index, found := findEntry(m.entries, m.capacity, key)
+	if found {
+		return m.entries[index].value
+	}
+	return undefinedVal
+}
+
+func mapSet(vm *VM, m *ObjMap, key, value Value) {
+	// If the map is getting too full, make room first.
+	if m.count+1 > m.capacity*mapLoadPercent/100 {
+		capacity := m.capacity * growFactor
+		if capacity < minCapacity {
+			capacity = minCapacity
+		}
+		resizeMap(vm, m, capacity)
+	}
+
+	if insertEntry(m.entries, m.capacity, key, value) {
+		m.count++
+	}
+}
+
+func mapClear(m *ObjMap) {
+	m.entries = nil
+	m.capacity = 0
+	m.count = 0
+}
+
+func mapRemoveKey(vm *VM, m *ObjMap, key Value) Value {
+	index, found := findEntry(m.entries, m.capacity, key)
+	if !found {
+		return nullVal
+	}
+
+	// Remove the entry from the map. Set this value to true, which marks it
+	// as a deleted slot.
+	entry := &m.entries[index]
+	value := entry.value
+	entry.key = undefinedVal
+	entry.value = trueVal
+
+	m.count--
+
+	if m.count == 0 {
+		// Removed the last item, so free the array.
+		mapClear(m)
+	} else if m.capacity > minCapacity &&
+		m.count < m.capacity/growFactor*mapLoadPercent/100 {
+		capacity := m.capacity / growFactor
+		if capacity < minCapacity {
+			capacity = minCapacity
+		}
+		// The map is getting empty, so shrink the entry array back down.
+		resizeMap(vm, m, capacity)
+	}
+
+	return value
+}
+
+func newModule(vm *VM, name *ObjString) *ObjModule {
+	vm.bytesAllocated += sizeModule
+	return &ObjModule{name: name}
+}
+
+func newRange(vm *VM, from, to float64, isInclusive bool) Value {
+	vm.bytesAllocated += sizeRange
+	r := &ObjRange{from: from, to: to, isInclusive: isInclusive}
+	r.classObj = vm.rangeClass
+	return objVal(r)
+}
+
+// hashString computes the FNV-1a hash of s. The C implementation reads the
+// bytes as (signed) char, so bytes >= 0x80 are sign-extended before being
+// mixed in; that is replicated here so that map ordering matches.
+func hashString(s string) uint32 {
+	hash := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		hash ^= uint32(int32(int8(s[i])))
+		hash *= 16777619
+	}
+	return hash
+}
+
+func newString(vm *VM, text string) *ObjString {
+	vm.bytesAllocated += sizeString + len(text) + 1
+	s := &ObjString{value: text, hash: hashString(text)}
+	s.classObj = vm.stringClass
+	if vm.stringClass == nil {
+		vm.bootStrings = append(vm.bootStrings, s)
+	}
+	return s
+}
+
+func newStringVal(vm *VM, text string) Value { return objVal(newString(vm, text)) }
+
+func newStringFromRange(vm *VM, source *ObjString, start int, count int, step int) Value {
+	from := source.value
+	length := 0
+	for i := 0; i < count; i++ {
+		length += utf8DecodeNumBytes(from[start+i*step])
+	}
+
+	buf := make([]byte, 0, length)
+	for i := 0; i < count; i++ {
+		index := start + i*step
+		codePoint := utf8Decode(from[index:])
+		if codePoint != -1 {
+			buf = utf8Encode(codePoint, buf)
+		}
+	}
+	// The C implementation allocates exactly length bytes even if some code
+	// points failed to decode; pad with zero bytes to match its length.
+	for len(buf) < length {
+		buf = append(buf, 0)
+	}
+	return newStringVal(vm, string(buf))
+}
+
+func numToString(vm *VM, value float64) Value {
+	return newStringVal(vm, formatNum(value))
+}
+
+func stringFromCodePoint(vm *VM, value int) Value {
+	return newStringVal(vm, string(utf8Encode(value, nil)))
+}
+
+func stringFromByte(vm *VM, value byte) Value {
+	return newStringVal(vm, string([]byte{value}))
+}
+
+func stringCodePointAt(vm *VM, s *ObjString, index int) Value {
+	codePoint := utf8Decode(s.value[index:])
+	if codePoint == -1 {
+		// If it isn't a valid UTF-8 sequence, treat it as a single raw byte.
+		return newStringVal(vm, s.value[index:index+1])
+	}
+	return stringFromCodePoint(vm, codePoint)
+}
+
+// stringFind uses the Boyer-Moore-Horspool string matching algorithm, as the
+// C implementation does. Returns -1 if not found.
+func stringFind(haystack, needle string, start int) int {
+	// Edge case: An empty needle is always found.
+	if len(needle) == 0 {
+		return start
+	}
+	// If the needle goes past the haystack it won't be found.
+	if start+len(needle) > len(haystack) {
+		return -1
+	}
+	// If the startIndex is too far it also won't be found.
+	if start >= len(haystack) {
+		return -1
+	}
+
+	var shift [256]int
+	needleEnd := len(needle) - 1
+	for i := range shift {
+		shift[i] = len(needle)
+	}
+	for index := 0; index < needleEnd; index++ {
+		shift[needle[index]] = needleEnd - index
+	}
+
+	lastChar := needle[needleEnd]
+	rangeEnd := len(haystack) - len(needle)
+	for index := start; index <= rangeEnd; {
+		c := haystack[index+needleEnd]
+		if lastChar == c && haystack[index:index+needleEnd] == needle[:needleEnd] {
+			return index
+		}
+		index += shift[c]
+	}
+	return -1
+}
+
+func newUpvalue(vm *VM, value *Value, slot int) *ObjUpvalue {
+	vm.bytesAllocated += sizeUpvalue
+	return &ObjUpvalue{value: value, closed: nullVal, slot: slot}
+}
+
+func getClass(vm *VM, value Value) *ObjClass {
+	if value.isNum() {
+		return vm.numClass
+	}
+	if value.obj != nil {
+		return value.obj.header().classObj
+	}
+	switch value.tag() {
+	case tagFalse, tagTrue:
+		return vm.boolClass
+	case tagNaN:
+		return vm.numClass
+	case tagNull:
+		return vm.nullClass
+	}
+	panic("unreachable")
+}
+
+// valuesSame reports whether a and b are the same object or identical
+// unboxed values (bitwise, as with NaN tagging).
+func valuesSame(a, b Value) bool {
+	return a.bits == b.bits && a.obj == b.obj
+}
+
+// valuesEqual reports whether a and b are equivalent. Immutable values
+// (null, bools, numbers, ranges, and strings) are equal if they have the same
+// data. All other values are equal if they are identical objects.
+func valuesEqual(a, b Value) bool {
+	if valuesSame(a, b) {
+		return true
+	}
+
+	// If we get here, it's only possible for two heap-allocated immutable
+	// objects to be equal.
+	if a.obj == nil || b.obj == nil {
+		return false
+	}
+
+	switch ao := a.obj.(type) {
+	case *ObjRange:
+		bo, ok := b.obj.(*ObjRange)
+		return ok && ao.from == bo.from && ao.to == bo.to && ao.isInclusive == bo.isInclusive
+	case *ObjString:
+		bo, ok := b.obj.(*ObjString)
+		return ok && ao.hash == bo.hash && ao.value == bo.value
+	}
+	return false
+}
+
+func mapIsValidKey(arg Value) bool {
+	if arg.isBool() || arg.isNull() || arg.isNum() {
+		return true
+	}
+	switch arg.obj.(type) {
+	case *ObjClass, *ObjRange, *ObjString:
+		return true
+	}
+	return false
+}
