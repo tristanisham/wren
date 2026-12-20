@@ -287,6 +287,15 @@ func (vm *VM) blackenObjects() {
 // collectGarbage runs a mark phase from the VM's roots and finalizes every
 // registered foreign object that was not reached.
 func (vm *VM) collectGarbage() {
+	// The mark phase only decides which foreign objects to finalize: Go
+	// frees the memory. With no foreign objects that have finalizers, a
+	// collection has nothing to do. (It would also recount the live bytes
+	// for the next automatic collection, which only runs once finalizable
+	// objects exist; until then the count just keeps growing.)
+	if len(vm.finalizable) == 0 {
+		return
+	}
+
 	vm.markEpoch++
 	if vm.markEpoch == 0 {
 		// Wrapped around: no object can still carry this epoch's mark
