@@ -51,6 +51,12 @@ build uses (`src/embed.go`).
 * A `VM` is not safe for concurrent use, and Wren code cannot run Go code
   that calls back into the same VM: `Interpret` or `Call` from inside a
   `Func` returns `ErrReentrant`. Use separate VMs for parallelism.
+* A VM can be bound to a context with `wren.NewWithContext(ctx, opts...)`:
+  once `ctx` is done, running code stops and nothing more runs (the VM still
+  needs `Close`). `wren.New(opts...)` is the same with
+  `context.Background()`. `InterpretContext` and `CallContext` add a
+  per-call context on top; whichever is done first stops the code and its
+  error is returned. Funcs can read the VM's context with `v.Context()`.
 * Cancellation works through an interrupt flag that the engine checks at
   every loop back-edge and every call of a Wren-defined method, so it stops
   infinite loops and unbounded recursion. It cannot interrupt a `Func`

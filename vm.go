@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/tristanisham/wren/internal/vm"
 )
@@ -17,7 +18,8 @@ import (
 // A VM is not safe for concurrent use: use it from one goroutine at a time.
 // Separate VMs are independent and may run in parallel.
 type VM struct {
-	vm *vm.VM
+	vm  *vm.VM
+	ctx context.Context // bounds every run; see NewWithContext
 
 	out     io.Writer
 	load    func(name string) (string, error)
@@ -91,9 +93,27 @@ func DefaultResolve(importer, name string) string {
 	return name
 }
 
-// New returns a new VM.
+// New returns a new VM that is not bound to a context: its code runs until
+// it finishes, unless a call is given a context of its own, as with
+// InterpretContext. It is NewWithContext with context.Background().
 func New(opts ...Option) *VM {
+	return NewWithContext(context.Background(), opts...)
+}
+
+// NewWithContext returns a new VM bound to ctx. When ctx is done, Wren code
+// running in the VM is stopped, as if every call had been given ctx (see
+// InterpretContext), and later calls that would run Wren code return
+// ctx.Err() without running it. Per-call contexts still apply: code stops
+// when either context is done.
+//
+// The VM is not closed when ctx is done; call Close as usual. Funcs can get
+// ctx with VM.Context, for example to stop Go work they are blocked in.
+func NewWithContext(ctx context.Context, opts ...Option) *VM {
+	if ctx == nil {
+		panic("wren: nil Context")
+	}
 	v := &VM{
+		ctx:         ctx,
 		out:         os.Stdout,
 		resolve:     DefaultResolve,
 		classes:     map[classKey]*Class{},
@@ -124,6 +144,10 @@ func New(opts ...Option) *VM {
 	return v
 }
 
+// Context returns the context the VM was created with (see NewWithContext);
+// for a VM made with New it is context.Background().
+func (v *VM) Context() context.Context { return v.ctx }
+
 // Close releases the VM. It runs the Finalize function of every foreign
 // object still alive. Handles of the VM become invalid.
 func (v *VM) Close() error {
@@ -153,10 +177,12 @@ func (v *VM) Interpret(module, source string) error {
 	return v.InterpretContext(context.Background(), module, source)
 }
 
-// InterpretContext is like Interpret, but stops the Wren code when ctx is
-// done. The code is stopped the next time it loops or calls a method written
-// in Wren, with a *RuntimeError that wraps ctx.Err(). A Func that is running
-// at that moment is not interrupted.
+// InterpretContext is like Interpret, but also stops the Wren code when ctx
+// is done (the VM's own context, from NewWithContext, applies either way).
+// The code is stopped the next time it loops or calls a method written
+// in Wren, with a *RuntimeError that wraps the Err of the context that was
+// done first. If the code catches the interruption and finishes anyway, that
+// Err is returned. A Func that is running at that moment is not interrupted.
 func (v *VM) InterpretContext(ctx context.Context, module, source string) error {
 	return v.run(ctx, func() vm.InterpretResult { return v.vm.Interpret(module, source) })
 }
@@ -216,10 +242,13 @@ func (v *VM) check() error {
 	return nil
 }
 
-// run runs Wren code started by start, watching ctx, and turns the result
-// into an error.
+// run runs Wren code started by start, watching ctx and the VM's context,
+// and turns the result into an error.
 func (v *VM) run(ctx context.Context, start func() vm.InterpretResult) error {
 	if err := v.check(); err != nil {
+		return err
+	}
+	if err := v.ctx.Err(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -229,24 +258,45 @@ func (v *VM) run(ctx context.Context, start func() vm.InterpretResult) error {
 	v.diags, v.rtErr, v.goErrs = nil, nil, nil
 	defer func() { v.running = false }()
 
-	var fired bool
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		fired = true
-		v.vm.Interrupt(ctx.Err().Error())
-	})
+	// The first context to be done interrupts the code; its Err is the
+	// result. stopErr is only read after every watcher has finished.
+	var (
+		mu      sync.Mutex
+		stopErr error
+	)
+	watch := func(c context.Context) (stop func()) {
+		done := make(chan struct{})
+		stopWatching := context.AfterFunc(c, func() {
+			defer close(done)
+			mu.Lock()
+			defer mu.Unlock()
+			if stopErr == nil {
+				stopErr = c.Err()
+				v.vm.Interrupt(stopErr.Error())
+			}
+		})
+		return func() {
+			if !stopWatching() {
+				<-done // the interrupt was requested; wait until it is recorded
+			}
+		}
+	}
+	stops := []func(){watch(v.ctx)}
+	if ctx != v.ctx {
+		stops = append(stops, watch(ctx))
+	}
 	result := start()
-	if !stop() {
-		<-done // the interrupt was requested; wait until it is recorded
+	for _, stop := range stops {
+		stop()
 	}
 	v.vm.ClearInterrupt()
+	fired := stopErr != nil
 
 	switch result {
 	case vm.ResultSuccess:
 		if fired {
 			// The code caught the interruption and finished anyway.
-			return ctx.Err()
+			return stopErr
 		}
 		return nil
 	case vm.ResultCompileError:
@@ -257,7 +307,7 @@ func (v *VM) run(ctx context.Context, start func() vm.InterpretResult) error {
 		e = &RuntimeError{Message: "runtime error"}
 	}
 	if fired {
-		e.causes = append(e.causes, ctx.Err())
+		e.causes = append(e.causes, stopErr)
 	}
 	for _, err := range v.goErrs {
 		if err.Error() == e.Message {

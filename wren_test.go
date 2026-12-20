@@ -470,3 +470,97 @@ class Util {
 		t.Errorf("%d live handles after the calls, want 1", n)
 	}
 }
+
+func TestNewWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var out bytes.Buffer
+	v := wren.NewWithContext(ctx, wren.WithOutput(&out))
+	defer v.Close()
+	if v.Context() != ctx {
+		t.Error("Context() is not the VM's context")
+	}
+
+	// Code runs normally while the context is live.
+	if err := v.Interpret("main", "class A {\n static f() { 1 }\n}\nSystem.print(\"live\")"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelling the VM's context stops running code, with no per-call context.
+	time.AfterFunc(20*time.Millisecond, cancel)
+	err := v.Interpret("main", "while (true) {}")
+	var re *wren.RuntimeError
+	if !errors.As(err, &re) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want a RuntimeError wrapping context.Canceled", err)
+	}
+
+	// Afterwards nothing more runs.
+	if err := v.Interpret("main", `System.print("ran")`); !errors.Is(err, context.Canceled) {
+		t.Errorf("Interpret after cancel: %v", err)
+	}
+	a, err := v.Lookup("main", "A") // does not run code
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Call("f()"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Call after cancel: %v", err)
+	}
+	if out.String() != "live\n" {
+		t.Errorf("output %q", out.String())
+	}
+}
+
+func TestNewWithContextAndCallContext(t *testing.T) {
+	// The per-call context ends first.
+	vmCtx, cancelVM := context.WithCancel(context.Background())
+	defer cancelVM()
+	v2 := wren.NewWithContext(vmCtx)
+	defer v2.Close()
+	callCtx, cancelCall := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelCall()
+	if err := v2.InterpretContext(callCtx, "main", "while (true) {}"); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("per-call deadline: %v", err)
+	}
+
+	// The VM's context ends first: its error is reported, not the call's.
+	vmCtx3, cancel3 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel3()
+	v3 := wren.NewWithContext(vmCtx3)
+	defer v3.Close()
+	longCtx, cancelLong := context.WithCancel(context.Background())
+	defer cancelLong()
+	if err := v3.InterpretContext(longCtx, "main", "while (true) {}"); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("VM deadline: %v", err)
+	}
+
+	// A plain New VM is bound to the background context.
+	if wren.New().Context() != context.Background() {
+		t.Error("New VM's context is not context.Background()")
+	}
+}
+
+func TestFuncUsesVMContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	v := wren.NewWithContext(ctx)
+	defer v.Close()
+	v.Define("main", "Host", wren.Class{Methods: map[string]wren.Func{
+		"static block()": func(args []any) (any, error) {
+			<-v.Context().Done() // stands in for blocking Go work
+			return nil, v.Context().Err()
+		},
+	}})
+	time.AfterFunc(20*time.Millisecond, cancel)
+	err := v.Interpret("main", "class Host {\n foreign static block()\n}\nHost.block()")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestNewWithContextNil(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("no panic for a nil context")
+		}
+	}()
+	//lint:ignore SA1012 testing the nil check
+	wren.NewWithContext(nil) //nolint:staticcheck
+}

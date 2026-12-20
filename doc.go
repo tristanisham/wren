@@ -11,8 +11,12 @@
 //
 // Errors are returned as values: a *CompileError lists what did not compile,
 // a *RuntimeError has the message and the stack trace of an uncaught Wren
-// error. InterpretContext and Handle.CallContext stop the Wren code when
-// their context is done.
+// error.
+//
+// Code can be stopped with a context in two ways: a VM made with
+// NewWithContext stops whatever it runs once its context is done, and
+// InterpretContext and Handle.CallContext stop one call. A VM made with New
+// has no context of its own (context.Background()).
 //
 // # Calling Wren from Go
 //
