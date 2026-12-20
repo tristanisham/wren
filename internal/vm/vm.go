@@ -56,6 +56,11 @@ type VM struct {
 	// Foreign objects whose class has a finalizer, in allocation order.
 	finalizable []*ObjForeign
 
+	// numOps maps a method symbol to the numOp the interpreter computes
+	// inline when the receiver and the argument are both numbers (0 for
+	// every other symbol). Set once by initializeCore.
+	numOps []uint8
+
 	// interrupt is set by Interrupt (from any goroutine) to the message of
 	// the runtime error to raise.
 	interrupt atomic.Pointer[string]
@@ -160,10 +165,11 @@ func (vm *VM) bindMethodValue(methodType Code, symbol int, module *ObjModule, cl
 	if methodValue.isString() {
 		name := methodValue.asCString()
 		method.typ = methodForeign
-		method.foreign = vm.findForeignMethod(moduleName(module), className,
+		foreign := vm.findForeignMethod(moduleName(module), className,
 			methodType == opMethodStatic, name)
+		method.ext = &methodExt{foreign: foreign}
 
-		if method.foreign == nil {
+		if foreign == nil {
 			vm.fiber.error = newStringVal(vm, "Could not find foreign method '"+
 				name+"' for class "+classObj.name.value+" in module '"+
 				moduleName(module)+"'.")
@@ -349,15 +355,15 @@ func (vm *VM) bindForeignClass(classObj *ObjClass, module *ObjModule) {
 
 	symbol := vm.methodNames.ensure(vm, "<allocate>")
 	if methods.Allocate != nil {
-		bindMethod(vm, classObj, symbol, Method{typ: methodForeign, foreign: methods.Allocate})
+		bindMethod(vm, classObj, symbol, Method{typ: methodForeign, ext: &methodExt{foreign: methods.Allocate}})
 	}
 
 	// Add the symbol even if there is no finalizer so we can ensure that the
 	// symbol itself is always in the symbol table.
 	symbol = vm.methodNames.ensure(vm, "<finalize>")
 	if methods.Finalize != nil || methods.FinalizeValue != nil {
-		bindMethod(vm, classObj, symbol, Method{typ: methodForeign, finalizer: methods.Finalize,
-			finalizerValue: methods.FinalizeValue})
+		bindMethod(vm, classObj, symbol, Method{typ: methodForeign, ext: &methodExt{
+			finalizer: methods.Finalize, finalizerValue: methods.FinalizeValue}})
 	}
 }
 
@@ -426,7 +432,7 @@ func (vm *VM) createForeign(fiber *ObjFiber, stackStart int) {
 	// Pass the constructor arguments to the allocator as well.
 	vm.apiStack = stackStart
 
-	method.foreign(vm)
+	method.ext.foreign(vm)
 
 	vm.apiStack = -1
 }
@@ -456,11 +462,11 @@ func finalizeForeign(vm *VM, foreign *ObjForeign) {
 	if method.typ == methodNone {
 		return
 	}
-	if method.finalizer != nil {
-		method.finalizer(foreign.data)
+	if method.ext.finalizer != nil {
+		method.ext.finalizer(foreign.data)
 	}
-	if method.finalizerValue != nil {
-		method.finalizerValue(foreign.value)
+	if method.ext.finalizerValue != nil {
+		method.ext.finalizerValue(foreign.value)
 	}
 }
 
@@ -619,15 +625,24 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 		ip         int
 		fn         *ObjFn
 		code       []byte
+
+		// The current fiber's stack and stack top, cached. They are written
+		// back to the fiber (fiber.stackTop = sp) before anything that can
+		// read them, allocate, or switch fibers, and reloaded afterwards,
+		// since calls can grow (reallocate) the stack.
+		stack []Value
+		sp    int
 	)
 
 	frame, stackStart, ip, fn, code = frameState(fiber)
+	stack, sp = fiber.stack, fiber.stackTop
 
 	var (
 		numArgs  int
 		symbol   int
 		argStart int
 		classObj *ObjClass
+		cond     bool
 	)
 
 	for {
@@ -637,57 +652,96 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 		switch instruction {
 		case opLoadLocal0, opLoadLocal1, opLoadLocal2, opLoadLocal3,
 			opLoadLocal4, opLoadLocal5, opLoadLocal6, opLoadLocal7, opLoadLocal8:
-			fiber.stack[fiber.stackTop] = fiber.stack[stackStart+int(instruction-opLoadLocal0)]
-			fiber.stackTop++
+			stack[sp] = stack[stackStart+int(instruction-opLoadLocal0)]
+			sp++
+
+			// The pairs below are the most common ones in running code.
+			// Handling the second instruction here saves a trip through
+			// the switch, whose single indirect jump predicts poorly.
+			next := Code(code[ip])
+			if next >= opLoadLocal0 && next <= opLoadLocal8 {
+				stack[sp] = stack[stackStart+int(next-opLoadLocal0)]
+				sp++
+				ip++
+				next = Code(code[ip])
+			}
+			if next >= opCall0 && next <= opCall16 {
+				ip++
+				if next == opCall1 {
+					goto doCall1
+				}
+				instruction = next
+				goto doCall
+			}
+			if next == opReturn {
+				ip++
+				goto doReturn
+			}
 
 		case opLoadLocal:
-			fiber.stack[fiber.stackTop] = fiber.stack[stackStart+int(code[ip])]
+			stack[sp] = stack[stackStart+int(code[ip])]
 			ip++
-			fiber.stackTop++
+			sp++
 
 		case opLoadFieldThis:
 			field := code[ip]
 			ip++
-			instance := fiber.stack[stackStart].asInstance()
-			fiber.stack[fiber.stackTop] = instance.fields[field]
-			fiber.stackTop++
+			instance := stack[stackStart].asInstance()
+			stack[sp] = instance.fields[field]
+			sp++
+			if Code(code[ip]) == opReturn {
+				ip++
+				goto doReturn
+			}
 
 		case opPop:
-			fiber.stackTop--
+			sp--
 
 		case opNull:
-			fiber.stack[fiber.stackTop] = nullVal
-			fiber.stackTop++
+			stack[sp] = nullVal
+			sp++
 
 		case opFalse:
-			fiber.stack[fiber.stackTop] = falseVal
-			fiber.stackTop++
+			stack[sp] = falseVal
+			sp++
 
 		case opTrue:
-			fiber.stack[fiber.stackTop] = trueVal
-			fiber.stackTop++
+			stack[sp] = trueVal
+			sp++
 
 		case opStoreLocal:
-			fiber.stack[stackStart+int(code[ip])] = fiber.stack[fiber.stackTop-1]
+			stack[stackStart+int(code[ip])] = stack[sp-1]
 			ip++
+			switch Code(code[ip]) {
+			case opPop:
+				ip++
+				sp--
+			case opJumpIf:
+				// The loop condition of a for statement.
+				sp--
+				if isFalsyValue(stack[sp]) {
+					ip += 3 + (int(code[ip+1])<<8 | int(code[ip+2]))
+				} else {
+					ip += 3
+				}
+			}
 
 		case opConstant:
-			fiber.stack[fiber.stackTop] = fn.constants[int(code[ip])<<8|int(code[ip+1])]
+			stack[sp] = fn.constants[int(code[ip])<<8|int(code[ip+1])]
 			ip += 2
-			fiber.stackTop++
+			sp++
+			if Code(code[ip]) == opCall1 {
+				ip++
+				goto doCall1
+			}
 
-		case opCall0, opCall1, opCall2, opCall3, opCall4, opCall5, opCall6,
+		case opCall1:
+			goto doCall1
+
+		case opCall0, opCall2, opCall3, opCall4, opCall5, opCall6,
 			opCall7, opCall8, opCall9, opCall10, opCall11, opCall12, opCall13,
 			opCall14, opCall15, opCall16:
-			// Add one for the implicit receiver argument.
-			numArgs = int(instruction-opCall0) + 1
-			symbol = int(code[ip])<<8 | int(code[ip+1])
-			ip += 2
-
-			// The receiver is the first argument.
-			argStart = fiber.stackTop - numArgs
-			classObj = getClass(vm, fiber.stack[argStart])
-			goto completeCall
+			goto doCall
 
 		case opSuper0, opSuper1, opSuper2, opSuper3, opSuper4, opSuper5,
 			opSuper6, opSuper7, opSuper8, opSuper9, opSuper10, opSuper11,
@@ -698,7 +752,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			ip += 2
 
 			// The receiver is the first argument.
-			argStart = fiber.stackTop - numArgs
+			argStart = sp - numArgs
 
 			// The superclass is stored in a constant.
 			classObj = fn.constants[int(code[ip])<<8|int(code[ip+1])].asClass()
@@ -707,44 +761,60 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 
 		case opLoadUpvalue:
 			upvalues := frame.closure.upvalues
-			fiber.stack[fiber.stackTop] = *upvalues[code[ip]].value
+			stack[sp] = *upvalues[code[ip]].value
 			ip++
-			fiber.stackTop++
+			sp++
 
 		case opStoreUpvalue:
 			upvalues := frame.closure.upvalues
-			*upvalues[code[ip]].value = fiber.stack[fiber.stackTop-1]
+			*upvalues[code[ip]].value = stack[sp-1]
 			ip++
 
 		case opLoadModuleVar:
-			fiber.stack[fiber.stackTop] = fn.module.variables[int(code[ip])<<8|int(code[ip+1])]
+			stack[sp] = fn.module.variables[int(code[ip])<<8|int(code[ip+1])]
 			ip += 2
-			fiber.stackTop++
+			sp++
+			if next := Code(code[ip]); next >= opCall0 && next <= opCall16 {
+				ip++
+				if next == opCall1 {
+					goto doCall1
+				}
+				instruction = next
+				goto doCall
+			}
 
 		case opStoreModuleVar:
-			fn.module.variables[int(code[ip])<<8|int(code[ip+1])] = fiber.stack[fiber.stackTop-1]
+			fn.module.variables[int(code[ip])<<8|int(code[ip+1])] = stack[sp-1]
 			ip += 2
+			if Code(code[ip]) == opPop {
+				ip++
+				sp--
+			}
 
 		case opStoreFieldThis:
 			field := code[ip]
 			ip++
-			instance := fiber.stack[stackStart].asInstance()
-			instance.fields[field] = fiber.stack[fiber.stackTop-1]
+			instance := stack[stackStart].asInstance()
+			instance.fields[field] = stack[sp-1]
+			if Code(code[ip]) == opPop {
+				ip++
+				sp--
+			}
 
 		case opLoadField:
 			field := code[ip]
 			ip++
-			receiver := fiber.stack[fiber.stackTop-1]
+			receiver := stack[sp-1]
 			instance := receiver.asInstance()
-			fiber.stack[fiber.stackTop-1] = instance.fields[field]
+			stack[sp-1] = instance.fields[field]
 
 		case opStoreField:
 			field := code[ip]
 			ip++
-			fiber.stackTop--
-			receiver := fiber.stack[fiber.stackTop]
+			sp--
+			receiver := stack[sp]
 			instance := receiver.asInstance()
-			instance.fields[field] = fiber.stack[fiber.stackTop-1]
+			instance.fields[field] = stack[sp-1]
 
 		case opJump:
 			offset := int(code[ip])<<8 | int(code[ip+1])
@@ -757,36 +827,39 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			ip += 2
 			// Checked before jumping, so that ip still points into the loop
 			// for the stack trace (a loop can start at instruction 0).
-			if vm.interrupt.Load() != nil && vm.interrupted(fiber) {
-				goto runtimeErr
+			if vm.interrupt.Load() != nil {
+				fiber.stackTop = sp
+				if vm.interrupted(fiber) {
+					goto runtimeErr
+				}
 			}
 			ip -= offset
 
 		case opJumpIf:
 			offset := int(code[ip])<<8 | int(code[ip+1])
 			ip += 2
-			fiber.stackTop--
-			if isFalsyValue(fiber.stack[fiber.stackTop]) {
+			sp--
+			if isFalsyValue(stack[sp]) {
 				ip += offset
 			}
 
 		case opAnd:
 			offset := int(code[ip])<<8 | int(code[ip+1])
 			ip += 2
-			if isFalsyValue(fiber.stack[fiber.stackTop-1]) {
+			if isFalsyValue(stack[sp-1]) {
 				// Short-circuit the right hand side.
 				ip += offset
 			} else {
 				// Discard the condition and evaluate the right hand side.
-				fiber.stackTop--
+				sp--
 			}
 
 		case opOr:
 			offset := int(code[ip])<<8 | int(code[ip+1])
 			ip += 2
-			if isFalsyValue(fiber.stack[fiber.stackTop-1]) {
+			if isFalsyValue(stack[sp-1]) {
 				// Discard the condition and evaluate the right hand side.
-				fiber.stackTop--
+				sp--
 			} else {
 				// Short-circuit the right hand side.
 				ip += offset
@@ -794,65 +867,34 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 
 		case opCloseUpvalue:
 			// Close the upvalue for the local if we have one.
-			closeUpvalues(fiber, fiber.stackTop-1)
-			fiber.stackTop--
+			closeUpvalues(fiber, sp-1)
+			sp--
 
 		case opReturn:
-			fiber.stackTop--
-			result := fiber.stack[fiber.stackTop]
-			fiber.numFrames--
-
-			// Close any upvalues still in scope.
-			closeUpvalues(fiber, stackStart)
-
-			// If the fiber is complete, end it.
-			if fiber.numFrames == 0 {
-				// See if there's another fiber to return to. If not, we're
-				// done.
-				if fiber.caller == nil {
-					// Store the final result value at the beginning of the
-					// stack so the host can get it.
-					fiber.stack[0] = result
-					fiber.stackTop = 1
-					return ResultSuccess
-				}
-
-				resumingFiber := fiber.caller
-				fiber.caller = nil
-				fiber = resumingFiber
-				vm.fiber = resumingFiber
-
-				// Store the result in the resuming fiber.
-				fiber.stack[fiber.stackTop-1] = result
-			} else {
-				// Store the result of the block in the first slot, which is
-				// where the caller expects it.
-				fiber.stack[stackStart] = result
-
-				// Discard the stack slots for the call frame (leaving one
-				// slot for the result).
-				fiber.stackTop = frame.stackStart + 1
-			}
-
-			frame, stackStart, ip, fn, code = frameState(fiber)
+			goto doReturn
 
 		case opConstruct:
-			fiber.stack[stackStart] = newInstance(vm, fiber.stack[stackStart].asClass())
+			fiber.stackTop = sp
+			stack[stackStart] = newInstance(vm, stack[stackStart].asClass())
 
 		case opForeignConstruct:
+			fiber.stackTop = sp
 			vm.createForeign(fiber, stackStart)
 			if hasError(fiber) {
 				goto runtimeErr
 			}
+			stack, sp = fiber.stack, fiber.stackTop
 
 		case opClosure:
 			// Create the closure and push it on the stack before creating
 			// upvalues so that it doesn't get collected.
 			function := fn.constants[int(code[ip])<<8|int(code[ip+1])].asFn()
 			ip += 2
+			fiber.stackTop = sp
 			closure := newClosure(vm, function)
-			fiber.stack[fiber.stackTop] = objVal(closure)
-			fiber.stackTop++
+			stack[sp] = objVal(closure)
+			sp++
+			fiber.stackTop = sp
 
 			// Capture upvalues, if any.
 			for i := 0; i < function.numUpvalues; i++ {
@@ -870,40 +912,47 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			}
 
 		case opEndClass:
+			fiber.stackTop = sp
 			vm.endClass()
 			if hasError(fiber) {
 				goto runtimeErr
 			}
+			stack, sp = fiber.stack, fiber.stackTop
 
 		case opClass:
 			numFields := int(code[ip])
 			ip++
+			fiber.stackTop = sp
 			vm.createClass(numFields, nil)
 			if hasError(fiber) {
 				goto runtimeErr
 			}
+			stack, sp = fiber.stack, fiber.stackTop
 
 		case opForeignClass:
+			fiber.stackTop = sp
 			vm.createClass(-1, fn.module)
 			if hasError(fiber) {
 				goto runtimeErr
 			}
+			stack, sp = fiber.stack, fiber.stackTop
 
 		case opMethodInstance, opMethodStatic:
 			sym := int(code[ip])<<8 | int(code[ip+1])
 			ip += 2
-			cls := fiber.stack[fiber.stackTop-1].asClass()
-			method := fiber.stack[fiber.stackTop-2]
+			cls := stack[sp-1].asClass()
+			method := stack[sp-2]
+			fiber.stackTop = sp
 			vm.bindMethodValue(instruction, sym, fn.module, cls, method)
 			if hasError(fiber) {
 				goto runtimeErr
 			}
-			fiber.stackTop -= 2
+			sp -= 2
 
 		case opEndModule:
 			vm.lastModule = fn.module
-			fiber.stack[fiber.stackTop] = nullVal
-			fiber.stackTop++
+			stack[sp] = nullVal
+			sp++
 
 		case opImportModule:
 			// Make a slot on the stack for the module's fiber to place the
@@ -913,9 +962,12 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			name := fn.constants[int(code[ip])<<8|int(code[ip+1])]
 			ip += 2
 			frame.ip = ip
+			fiber.stackTop = sp
 			imported := vm.importModule(name)
-			fiber.stack[fiber.stackTop] = imported
-			fiber.stackTop++
+			stack, sp = fiber.stack, fiber.stackTop
+			stack[sp] = imported
+			sp++
+			fiber.stackTop = sp
 			if hasError(fiber) {
 				goto runtimeErr
 			}
@@ -925,6 +977,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				frame.ip = ip
 				vm.callFunction(fiber, imported.asClosure(), 1)
 				frame, stackStart, ip, fn, code = frameState(fiber)
+				stack, sp = fiber.stack, fiber.stackTop
 			} else {
 				// The module has already been loaded. Remember it so we can
 				// import variables from it if needed.
@@ -934,12 +987,13 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 		case opImportVariable:
 			variable := fn.constants[int(code[ip])<<8|int(code[ip+1])]
 			ip += 2
+			fiber.stackTop = sp
 			result := vm.getModuleVariable(vm.lastModule, variable)
 			if hasError(fiber) {
 				goto runtimeErr
 			}
-			fiber.stack[fiber.stackTop] = result
-			fiber.stackTop++
+			stack[sp] = result
+			sp++
 
 		case opEnd:
 			// A CODE_END should always be preceded by a CODE_RETURN. If we
@@ -948,6 +1002,172 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 
 		default:
 			panic("unknown opcode")
+		}
+		continue
+
+	doCall:
+		// A call instruction other than CALL_1; instruction holds it.
+		// Add one for the implicit receiver argument.
+		numArgs = int(instruction-opCall0) + 1
+		symbol = int(code[ip])<<8 | int(code[ip+1])
+		ip += 2
+
+		// The receiver is the first argument.
+		argStart = sp - numArgs
+		classObj = getClass(vm, stack[argStart])
+		goto completeCall
+
+	doCall1:
+		{
+			symbol = int(code[ip])<<8 | int(code[ip+1])
+			ip += 2
+
+			// Operators on two numbers, and equality of strings, inline.
+			// The methods of Num and String cannot be redefined, so this
+			// is what the primitives in their method tables would compute.
+			a, b := stack[sp-2], stack[sp-1]
+			if symbol < len(vm.numOps) {
+				op := vm.numOps[symbol]
+				if a.isNum() && b.isNum() {
+					x, y := a.asNum(), b.asNum()
+					var r float64
+					switch op {
+					case numOpAdd:
+						r = x + y
+					case numOpSub:
+						r = x - y
+					case numOpMul:
+						r = x * y
+					case numOpDiv:
+						r = x / y
+					case numOpLt:
+						cond = x < y
+						goto compared
+					case numOpGt:
+						cond = x > y
+						goto compared
+					case numOpLe:
+						cond = x <= y
+						goto compared
+					case numOpGe:
+						cond = x >= y
+						goto compared
+					case numOpEq:
+						cond = x == y
+						goto compared
+					case numOpNe:
+						cond = x != y
+						goto compared
+					default:
+						goto slowCall1
+					}
+					sp--
+					stack[sp-1] = numVal(r)
+					continue
+				}
+				if a.isString() {
+					// String inherits Object's == and !=.
+					switch op {
+					case numOpEq:
+						cond = valuesEqual(a, b)
+						goto compared
+					case numOpNe:
+						cond = !valuesEqual(a, b)
+						goto compared
+					}
+				}
+			}
+		slowCall1:
+			numArgs = 2
+			argStart = sp - 2
+			classObj = getClass(vm, a)
+			goto completeCall
+		}
+
+	compared:
+		// A comparison is usually the condition of an if or a loop: do the
+		// conditional jump that follows here, instead of pushing the boolean
+		// and dispatching again.
+		if Code(code[ip]) == opJumpIf {
+			sp -= 2
+			if cond {
+				ip += 3
+			} else {
+				ip += 3 + (int(code[ip+1])<<8 | int(code[ip+2]))
+			}
+			continue
+		}
+		sp--
+		stack[sp-1] = boolVal(cond)
+		continue
+
+	doReturn:
+		{
+			sp--
+			result := stack[sp]
+			fiber.numFrames--
+
+			// Close any upvalues still in scope.
+			if fiber.openUpvalues != nil {
+				closeUpvalues(fiber, stackStart)
+			}
+
+			// If the fiber is complete, end it.
+			if fiber.numFrames == 0 {
+				// See if there's another fiber to return to. If not, we're
+				// done.
+				if fiber.caller == nil {
+					// Store the final result value at the beginning of the
+					// stack so the host can get it.
+					stack[0] = result
+					fiber.stackTop = 1
+					return ResultSuccess
+				}
+
+				fiber.stackTop = sp
+				resumingFiber := fiber.caller
+				fiber.caller = nil
+				fiber = resumingFiber
+				vm.fiber = resumingFiber
+
+				// Store the result in the resuming fiber.
+				fiber.stack[fiber.stackTop-1] = result
+
+				frame, stackStart, ip, fn, code = frameState(fiber)
+				stack, sp = fiber.stack, fiber.stackTop
+			} else {
+				// Store the result of the block in the first slot, which is
+				// where the caller expects it.
+				stack[stackStart] = result
+
+				// Discard the stack slots for the call frame (leaving one
+				// slot for the result) and go back to the caller's frame.
+				sp = stackStart + 1
+				frame = &fiber.frames[fiber.numFrames-1]
+				stackStart = frame.stackStart
+				ip = frame.ip
+				fn = frame.closure.fn
+				code = fn.code
+
+				// What the caller most often does with the result.
+				next := Code(code[ip])
+				if next >= opCall0 && next <= opCall16 {
+					ip++
+					if next == opCall1 {
+						goto doCall1
+					}
+					instruction = next
+					goto doCall
+				}
+				switch next {
+				case opPop:
+					ip++
+					sp--
+				case opReturn:
+					ip++
+					goto doReturn
+				}
+			}
 		}
 		continue
 
@@ -962,10 +1182,20 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 
 			switch method.typ {
 			case methodPrimitive:
-				if method.primitive(vm, fiber.stack[argStart:]) {
+				fiber.stackTop = sp
+				if method.primitive(vm, stack[argStart:]) {
 					// The result is now in the first arg slot. Discard the
-					// other stack slots.
-					fiber.stackTop -= numArgs - 1
+					// other stack slots. (Primitives that return true do
+					// not touch the fiber's stack.)
+					sp -= numArgs - 1
+					if Code(code[ip]) == opJumpIf {
+						sp--
+						if isFalsyValue(stack[sp]) {
+							ip += 3 + (int(code[ip+1])<<8 | int(code[ip+2]))
+						} else {
+							ip += 3
+						}
+					}
 				} else {
 					// An error, fiber switch, or call frame change occurred.
 					frame.ip = ip
@@ -980,29 +1210,51 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 						goto runtimeErr
 					}
 					frame, stackStart, ip, fn, code = frameState(fiber)
+					stack, sp = fiber.stack, fiber.stackTop
 				}
 
 			case methodFunctionCall:
-				if !checkArity(vm, fiber.stack[argStart], numArgs) {
+				fiber.stackTop = sp
+				if !checkArity(vm, stack[argStart], numArgs) {
 					goto runtimeErr
 				}
 				frame.ip = ip
-				method.primitive(vm, fiber.stack[argStart:])
+				method.primitive(vm, stack[argStart:])
 				frame, stackStart, ip, fn, code = frameState(fiber)
+				stack, sp = fiber.stack, fiber.stackTop
 
 			case methodForeign:
-				vm.callForeign(fiber, method.foreign, numArgs)
+				fiber.stackTop = sp
+				vm.callForeign(fiber, method.ext.foreign, numArgs)
 				if hasError(fiber) {
 					goto runtimeErr
 				}
+				stack, sp = fiber.stack, fiber.stackTop
 
 			case methodBlock:
 				if vm.interrupt.Load() != nil && vm.interrupted(fiber) {
 					goto runtimeErr
 				}
+				// What callFunction does, on the cached registers: push a
+				// call frame for the closure and switch to it.
+				closure := method.closure
 				frame.ip = ip
-				vm.callFunction(fiber, method.closure, numArgs)
-				frame, stackStart, ip, fn, code = frameState(fiber)
+				fn = closure.fn
+				if fiber.numFrames == len(fiber.frames) || sp+fn.maxSlots > len(stack) {
+					fiber.stackTop = sp
+					vm.callFunction(fiber, closure, numArgs)
+					frame, stackStart, ip, fn, code = frameState(fiber)
+					stack, sp = fiber.stack, fiber.stackTop
+					continue
+				}
+				frame = &fiber.frames[fiber.numFrames]
+				fiber.numFrames++
+				stackStart = sp - numArgs
+				frame.stackStart = stackStart
+				frame.closure = closure
+				frame.ip = 0
+				ip = 0
+				code = fn.code
 
 			default:
 				panic("unreachable")
@@ -1018,6 +1270,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 		}
 		fiber = vm.fiber
 		frame, stackStart, ip, fn, code = frameState(fiber)
+		stack, sp = fiber.stack, fiber.stackTop
 	}
 }
 

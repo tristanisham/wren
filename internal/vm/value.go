@@ -2,6 +2,7 @@ package vm
 
 import (
 	"math"
+	"unsafe"
 )
 
 // This file is a port of wren_value.h / wren_value.c.
@@ -34,10 +35,20 @@ const (
 )
 
 // Value is any Wren value.
+//
+// For a heap object, p points to it and bits is objBits plus the object's
+// ObjType, so that type tests are a single comparison and the object header
+// (every object struct embeds Obj as its first field) is one load away. For
+// every other value p is nil and bits holds the NaN-tagged bits. p is an
+// unsafe.Pointer rather than an interface to keep Value at 16 bytes and avoid
+// dynamic dispatch; the pointer is still visible to the Go garbage collector.
 type Value struct {
-	obj  Object
+	p    unsafe.Pointer
 	bits uint64
 }
+
+// objTypeMask covers the ObjType stored in the low bits of an object's bits.
+const objTypeMask = 0xf
 
 var (
 	nullVal      = Value{bits: nullBits}
@@ -82,7 +93,15 @@ type Object interface {
 func (o *Obj) header() *Obj { return o }
 
 func numVal(n float64) Value { return Value{bits: math.Float64bits(n)} }
-func objVal(o Object) Value  { return Value{obj: o, bits: objBits} }
+func objVal(o Object) Value {
+	return Value{p: ifaceData(o), bits: objBits | uint64(o.objType())}
+}
+
+// ifaceData returns the pointer stored in a non-empty interface holding a
+// pointer type (every Object implementation is a pointer).
+func ifaceData(o Object) unsafe.Pointer {
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&o))[1]
+}
 func boolVal(b bool) Value {
 	if b {
 		return trueVal
@@ -91,7 +110,7 @@ func boolVal(b bool) Value {
 }
 
 func (v Value) isNum() bool       { return v.bits&qnan != qnan }
-func (v Value) isObj() bool       { return v.obj != nil }
+func (v Value) isObj() bool       { return v.bits&^objTypeMask == objBits }
 func (v Value) isFalse() bool     { return v.bits == falseBits }
 func (v Value) isNull() bool      { return v.bits == nullBits }
 func (v Value) isUndefined() bool { return v.bits == undefinedBits }
@@ -100,29 +119,90 @@ func (v Value) asBool() bool      { return v.bits == trueBits }
 func (v Value) asNum() float64    { return math.Float64frombits(v.bits) }
 func (v Value) tag() int          { return int(v.bits & maskTag) }
 
-func (v Value) isClass() bool    { _, ok := v.obj.(*ObjClass); return ok }
-func (v Value) isClosure() bool  { _, ok := v.obj.(*ObjClosure); return ok }
-func (v Value) isFiber() bool    { _, ok := v.obj.(*ObjFiber); return ok }
-func (v Value) isFn() bool       { _, ok := v.obj.(*ObjFn); return ok }
-func (v Value) isForeign() bool  { _, ok := v.obj.(*ObjForeign); return ok }
-func (v Value) isInstance() bool { _, ok := v.obj.(*ObjInstance); return ok }
-func (v Value) isList() bool     { _, ok := v.obj.(*ObjList); return ok }
-func (v Value) isMap() bool      { _, ok := v.obj.(*ObjMap); return ok }
-func (v Value) isRange() bool    { _, ok := v.obj.(*ObjRange); return ok }
-func (v Value) isString() bool   { _, ok := v.obj.(*ObjString); return ok }
+// objKind returns the ObjType of an object value; only meaningful if isObj.
+func (v Value) objKind() ObjType { return ObjType(v.bits & objTypeMask) }
 
-func (v Value) asClass() *ObjClass       { return v.obj.(*ObjClass) }
-func (v Value) asClosure() *ObjClosure   { return v.obj.(*ObjClosure) }
-func (v Value) asFiber() *ObjFiber       { return v.obj.(*ObjFiber) }
-func (v Value) asFn() *ObjFn             { return v.obj.(*ObjFn) }
-func (v Value) asForeign() *ObjForeign   { return v.obj.(*ObjForeign) }
-func (v Value) asInstance() *ObjInstance { return v.obj.(*ObjInstance) }
-func (v Value) asList() *ObjList         { return v.obj.(*ObjList) }
-func (v Value) asMap() *ObjMap           { return v.obj.(*ObjMap) }
-func (v Value) asModule() *ObjModule     { return v.obj.(*ObjModule) }
-func (v Value) asRange() *ObjRange       { return v.obj.(*ObjRange) }
-func (v Value) asString() *ObjString     { return v.obj.(*ObjString) }
-func (v Value) asCString() string        { return v.obj.(*ObjString).value }
+func (v Value) is(t ObjType) bool { return v.bits == objBits|uint64(t) }
+
+func (v Value) isClass() bool    { return v.is(objClass) }
+func (v Value) isClosure() bool  { return v.is(objClosure) }
+func (v Value) isFiber() bool    { return v.is(objFiber) }
+func (v Value) isFn() bool       { return v.is(objFn) }
+func (v Value) isForeign() bool  { return v.is(objForeign) }
+func (v Value) isInstance() bool { return v.is(objInstance) }
+func (v Value) isList() bool     { return v.is(objList) }
+func (v Value) isMap() bool      { return v.is(objMap) }
+func (v Value) isRange() bool    { return v.is(objRange) }
+func (v Value) isString() bool   { return v.is(objString) }
+
+// ptr returns the object pointer after checking that v holds an object of
+// type t. The check keeps the conversions below memory-safe: a wrong
+// conversion panics, as the interface type assertions it replaces did,
+// instead of reinterpreting memory.
+func (v Value) ptr(t ObjType) unsafe.Pointer {
+	if v.bits != objBits|uint64(t) {
+		badObj(v, t)
+	}
+	return v.p
+}
+
+//go:noinline
+func badObj(v Value, t ObjType) {
+	panic("wren: internal error: value is not an object of type " + objTypeNames[t])
+}
+
+var objTypeNames = [...]string{"class", "closure", "fiber", "fn", "foreign", "instance", "list", "map", "module", "range", "string", "upvalue"}
+
+func (v Value) asClass() *ObjClass       { return (*ObjClass)(v.ptr(objClass)) }
+func (v Value) asClosure() *ObjClosure   { return (*ObjClosure)(v.ptr(objClosure)) }
+func (v Value) asFiber() *ObjFiber       { return (*ObjFiber)(v.ptr(objFiber)) }
+func (v Value) asFn() *ObjFn             { return (*ObjFn)(v.ptr(objFn)) }
+func (v Value) asForeign() *ObjForeign   { return (*ObjForeign)(v.ptr(objForeign)) }
+func (v Value) asInstance() *ObjInstance { return (*ObjInstance)(v.ptr(objInstance)) }
+func (v Value) asList() *ObjList         { return (*ObjList)(v.ptr(objList)) }
+func (v Value) asMap() *ObjMap           { return (*ObjMap)(v.ptr(objMap)) }
+func (v Value) asModule() *ObjModule     { return (*ObjModule)(v.ptr(objModule)) }
+func (v Value) asRange() *ObjRange       { return (*ObjRange)(v.ptr(objRange)) }
+func (v Value) asString() *ObjString     { return (*ObjString)(v.ptr(objString)) }
+func (v Value) asCString() string        { return v.asString().value }
+
+// header returns the header of an object value.
+func (v Value) header() *Obj { return (*Obj)(v.p) }
+
+// object returns the object v holds as an Object, or nil. It is for code off
+// the hot paths that wants a type switch.
+func (v Value) object() Object {
+	if !v.isObj() {
+		return nil
+	}
+	switch v.objKind() {
+	case objClass:
+		return (*ObjClass)(v.p)
+	case objClosure:
+		return (*ObjClosure)(v.p)
+	case objFiber:
+		return (*ObjFiber)(v.p)
+	case objFn:
+		return (*ObjFn)(v.p)
+	case objForeign:
+		return (*ObjForeign)(v.p)
+	case objInstance:
+		return (*ObjInstance)(v.p)
+	case objList:
+		return (*ObjList)(v.p)
+	case objMap:
+		return (*ObjMap)(v.p)
+	case objModule:
+		return (*ObjModule)(v.p)
+	case objRange:
+		return (*ObjRange)(v.p)
+	case objString:
+		return (*ObjString)(v.p)
+	case objUpvalue:
+		return (*ObjUpvalue)(v.p)
+	}
+	panic("unreachable")
+}
 
 func isFalsyValue(v Value) bool { return v.bits == falseBits || v.bits == nullBits }
 
@@ -238,12 +318,18 @@ const (
 type Method struct {
 	typ       MethodType
 	primitive Primitive
+	closure   *ObjClosure
+	// ext holds what only foreign methods need, to keep the entries of
+	// method tables, which the interpreter indexes on every call, small.
+	ext *methodExt
+}
+
+type methodExt struct {
 	foreign   ForeignMethodFn
 	finalizer FinalizerFn
 	// finalizerValue is the finalizer for foreign classes whose instances
 	// hold Go values (ForeignClassMethods.FinalizeValue).
 	finalizerValue func(value any)
-	closure        *ObjClosure
 }
 
 // ObjClass is a class (including metaclasses).
@@ -275,6 +361,23 @@ type ObjInstance struct {
 }
 
 func (*ObjInstance) objType() ObjType { return objInstance }
+
+// Instances with their fields in the same allocation (see newInstance).
+// ObjInstance must come first: a pointer to it is the object pointer.
+type (
+	instance2 struct {
+		ObjInstance
+		f [2]Value
+	}
+	instance4 struct {
+		ObjInstance
+		f [4]Value
+	}
+	instance8 struct {
+		ObjInstance
+		f [8]Value
+	}
+)
 
 // ObjList is a growable list of values.
 type ObjList struct {
@@ -472,13 +575,30 @@ func functionBindName(fn *ObjFn, name string) {
 
 func newInstance(vm *VM, classObj *ObjClass) Value {
 	vm.bytesAllocated += sizeInstance + classObj.numFields*sizeValue
-	instance := &ObjInstance{}
+	// Allocate the fields together with the instance when there are few
+	// enough of them: one allocation instead of two.
+	var instance *ObjInstance
+	switch n := classObj.numFields; {
+	case n == 0:
+		instance = &ObjInstance{}
+	case n <= 2:
+		x := &instance2{}
+		instance = &x.ObjInstance
+		instance.fields = x.f[:n]
+	case n <= 4:
+		x := &instance4{}
+		instance = &x.ObjInstance
+		instance.fields = x.f[:n]
+	case n <= 8:
+		x := &instance8{}
+		instance = &x.ObjInstance
+		instance.fields = x.f[:n]
+	default:
+		instance = &ObjInstance{fields: make([]Value, n)}
+	}
 	instance.classObj = classObj
-	if classObj.numFields > 0 {
-		instance.fields = make([]Value, classObj.numFields)
-		for i := range instance.fields {
-			instance.fields[i] = nullVal
-		}
+	for i := range instance.fields {
+		instance.fields[i] = nullVal
 	}
 	return objVal(instance)
 }
@@ -494,8 +614,17 @@ func newList(vm *VM, numElements int) *ObjList {
 }
 
 func listAppend(vm *VM, list *ObjList, value Value) {
-	if len(list.elements) == cap(list.elements) {
-		vm.bytesAllocated += (len(list.elements) + 1) * sizeValue
+	if n := len(list.elements); n == cap(list.elements) {
+		vm.bytesAllocated += (n + 1) * sizeValue
+		// Double the capacity, like the C implementation's buffers. (append
+		// grows large slices by a quarter, which copies far more.)
+		capacity := 2 * n
+		if capacity < 4 {
+			capacity = 4
+		}
+		elements := make([]Value, n, capacity)
+		copy(elements, list.elements)
+		list.elements = elements
 	}
 	list.elements = append(list.elements, value)
 }
@@ -565,8 +694,8 @@ func hashObject(object Object) uint32 {
 }
 
 func hashValue(value Value) uint32 {
-	if value.obj != nil {
-		return hashObject(value.obj)
+	if value.isObj() {
+		return hashObject(value.object())
 	}
 	return hashBits(value.bits)
 }
@@ -830,8 +959,8 @@ func getClass(vm *VM, value Value) *ObjClass {
 	if value.isNum() {
 		return vm.numClass
 	}
-	if value.obj != nil {
-		return value.obj.header().classObj
+	if value.isObj() {
+		return value.header().classObj
 	}
 	switch value.tag() {
 	case tagFalse, tagTrue:
@@ -847,7 +976,7 @@ func getClass(vm *VM, value Value) *ObjClass {
 // valuesSame reports whether a and b are the same object or identical
 // unboxed values (bitwise, as with NaN tagging).
 func valuesSame(a, b Value) bool {
-	return a.bits == b.bits && a.obj == b.obj
+	return a.bits == b.bits && a.p == b.p
 }
 
 // valuesEqual reports whether a and b are equivalent. Immutable values
@@ -860,17 +989,17 @@ func valuesEqual(a, b Value) bool {
 
 	// If we get here, it's only possible for two heap-allocated immutable
 	// objects to be equal.
-	if a.obj == nil || b.obj == nil {
+	// Both must be objects of the same type.
+	if a.bits != b.bits || !a.isObj() {
 		return false
 	}
-
-	switch ao := a.obj.(type) {
-	case *ObjRange:
-		bo, ok := b.obj.(*ObjRange)
-		return ok && ao.from == bo.from && ao.to == bo.to && ao.isInclusive == bo.isInclusive
-	case *ObjString:
-		bo, ok := b.obj.(*ObjString)
-		return ok && ao.hash == bo.hash && ao.value == bo.value
+	switch a.objKind() {
+	case objRange:
+		ao, bo := a.asRange(), b.asRange()
+		return ao.from == bo.from && ao.to == bo.to && ao.isInclusive == bo.isInclusive
+	case objString:
+		ao, bo := a.asString(), b.asString()
+		return ao.hash == bo.hash && ao.value == bo.value
 	}
 	return false
 }
@@ -879,9 +1008,5 @@ func mapIsValidKey(arg Value) bool {
 	if arg.isBool() || arg.isNull() || arg.isNum() {
 		return true
 	}
-	switch arg.obj.(type) {
-	case *ObjClass, *ObjRange, *ObjString:
-		return true
-	}
-	return false
+	return arg.isClass() || arg.isRange() || arg.isString()
 }

@@ -32,10 +32,10 @@ func (vm *VM) grayObj(obj Object) {
 
 // grayValue marks value as reachable. If it is not an object, does nothing.
 func (vm *VM) grayValue(value Value) {
-	if value.obj == nil {
+	if !value.isObj() {
 		return
 	}
-	vm.grayObj(value.obj)
+	vm.grayObj(value.object())
 }
 
 func (vm *VM) grayValues(values []Value) {

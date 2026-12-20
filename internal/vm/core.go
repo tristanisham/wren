@@ -1119,8 +1119,7 @@ func primObjectIs(vm *VM, args []Value) bool {
 }
 
 func primObjectToString(vm *VM, args []Value) bool {
-	obj := args[0].obj
-	name := obj.header().classObj.name
+	name := args[0].header().classObj.name
 	args[0] = newStringVal(vm, "instance of "+name.value)
 	return true
 }
@@ -1802,4 +1801,40 @@ func initializeCore(vm *VM) {
 		s.classObj = vm.stringClass
 	}
 	vm.bootStrings = nil
+
+	vm.initNumOps()
+}
+
+// Operators on two numbers that the interpreter computes inline instead of
+// calling Num's primitives (see runInterpreter).
+const (
+	numOpNone = iota
+	numOpAdd
+	numOpSub
+	numOpMul
+	numOpDiv
+	numOpLt
+	numOpGt
+	numOpLe
+	numOpGe
+	numOpEq
+	numOpNe
+)
+
+func (vm *VM) initNumOps() {
+	ops := map[string]uint8{
+		"+(_)": numOpAdd, "-(_)": numOpSub, "*(_)": numOpMul, "/(_)": numOpDiv,
+		"<(_)": numOpLt, ">(_)": numOpGt, "<=(_)": numOpLe, ">=(_)": numOpGe,
+		"==(_)": numOpEq, "!=(_)": numOpNe,
+	}
+	for name, op := range ops {
+		symbol := vm.methodNames.find(name)
+		if symbol < 0 || vm.numClass.methods[symbol].typ != methodPrimitive {
+			panic("wren: Num has no primitive " + name)
+		}
+		if symbol >= len(vm.numOps) {
+			vm.numOps = append(vm.numOps, make([]uint8, symbol+1-len(vm.numOps))...)
+		}
+		vm.numOps[symbol] = op
+	}
 }
