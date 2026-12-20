@@ -1,27 +1,78 @@
-# Wren in pure Go
+# Wren in pure Go: idiomatic API
 
-This branch adds a pure Go (no cgo) implementation of Wren 0.4.0 next to the
-C sources. It is a function-for-function port of the C VM: the same
-single-pass compiler, bytecode, opcodes, core library, error messages and
-embedding API, with each `wrenXxx(vm, ...)` function becoming a method
-`vm.Xxx(...)` on `*wren.VM`.
+This branch adds a pure Go (no cgo) implementation of Wren 0.4.0 with an API
+designed for Go programs. It has two layers:
+
+* **`github.com/tristanisham/wren`** (the repository root) is the public
+  API: errors as values (`*CompileError`, `*RuntimeError`), output to any
+  `io.Writer`, modules loaded from an `fs.FS`, cancellation with
+  `context.Context`, Go functions as Wren methods, Go values inside foreign
+  objects, and automatic conversion between Wren and Go values.
+* **`internal/vm`** is the engine: the same function-for-function port of the
+  C VM as on the `claude/confident-ride-fh8dzu` branch, which passes the whole
+  official test suite with output identical to the C build. It is internal,
+  so it can change without breaking users of the public API.
 
 ```go
-import "github.com/tristanisham/wren"
+v := wren.New(wren.WithOutput(os.Stdout), wren.WithModules(os.DirFS("scripts")))
+defer v.Close()
 
-var config wren.Configuration
-wren.InitConfiguration(&config)
-config.WriteFn = func(vm *wren.VM, text string) { fmt.Print(text) }
-vm := wren.NewVM(&config)
-defer vm.Free()
-vm.Interpret("main", `System.print("Hello from Wren")`)
+v.Define("main", "Host", wren.Class{Methods: map[string]wren.Func{
+	"static env(_)": func(args []any) (any, error) {
+		name, _ := args[1].(string)
+		return os.Getenv(name), nil
+	},
+}})
+
+ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+defer cancel()
+err := v.InterpretContext(ctx, "main", `
+foreign class Host {
+  foreign static env(name)
+}
+System.print(Host.env("HOME"))
+`)
+var re *wren.RuntimeError
+if errors.As(err, &re) {
+	fmt.Println(re.Message, re.Stack)
+}
 ```
+
+See the package documentation (`go doc github.com/tristanisham/wren`) and
+`example_test.go` for the rest: `Lookup` and `Handle.Call`, `Variable`,
+foreign classes with `Class.New` and `Finalize`, `Instance`, `Retain`.
 
 The Wren-language half of the core library (`src/vm/wren_core.wren`) and the
 optional `meta` and `random` modules are embedded from the same files the C
-build uses.
+build uses (`src/embed.go`).
 
-## Layout
+### Design notes
+
+* A `VM` is not safe for concurrent use, and Wren code cannot run Go code
+  that calls back into the same VM: `Interpret` or `Call` from inside a
+  `Func` returns `ErrReentrant`. Use separate VMs for parallelism.
+* Cancellation works through an interrupt flag that the engine checks at
+  every loop back-edge and every call of a Wren-defined method, so it stops
+  infinite loops and unbounded recursion. It cannot interrupt a `Func`
+  that is blocked in Go. Catching the interruption with `Fiber.try` does
+  not help: the flag stays set until the run ends, and the error unwraps to
+  `ctx.Err()`. The check costs 0–3% on the bundled benchmarks.
+* Handles passed to a `Func` are released when it returns unless retained
+  with `Retain`; handles from `Lookup`, `Call` and `Variable` live until
+  `Release` or `Close`.
+* Errors returned by a `Func` abort the running fiber with the error's
+  message, so Wren code can catch them with `Fiber.try`; if nothing catches
+  it, the `*RuntimeError` unwraps to the original Go error (`errors.Is`).
+* Output keeps NUL bytes (the C API cuts strings at the first NUL).
+
+### Engine changes from the 1:1 branch
+
+Small additions, none of which change the behavior of Wren code: foreign
+objects can hold a Go value (`SetSlotNewForeignValue`, with a finalizer that
+receives it), `Interrupt`/`ClearInterrupt`, `GetSlotGo`/`SetSlotGo`
+conversions, and a `KeepNUL` option for output.
+
+## Engine layout (internal/vm)
 
 | Go file | C source |
 | --- | --- |
@@ -48,8 +99,10 @@ python3 util/test.py --suffix _go             # the upstream harness
 ```
 
 Both report 866 tests / 3861 expectations passing, the same as the C build.
-`go test` also runs `libm_test.go`, which checks the math functions against
-6300 results recorded from glibc (`testdata/libm_glibc.txt`).
+`go test` also runs `internal/vm/libm_test.go`, which checks the math
+functions against 6300 results recorded from glibc
+(`internal/vm/testdata/libm_glibc.txt`), and the tests and examples of the
+public API.
 
 ## Math functions
 
@@ -80,7 +133,10 @@ The functions follow glibc's FMA code path, which glibc picks on CPUs with
 FMA and AVX2. A C build on an older CPU, or with another libm (macOS,
 Windows, musl), prints what that libm computes instead.
 
-## Where it differs from the C implementation
+## Where the engine differs from the C implementation
+
+These apply to the engine's C-style API; the public API above hides most of
+them.
 
 * **Memory** is managed by the Go garbage collector. `ReallocateFn` is
   accepted but never called. Wren's mark phase is kept only to decide when

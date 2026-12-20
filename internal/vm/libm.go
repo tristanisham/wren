@@ -21,7 +21,7 @@
 // On CPUs without FMA, glibc uses a different (non-FMA) code path, so a C
 // build on such a machine can print different digits than this port does.
 
-package wren
+package vm
 
 import "math"
 

@@ -1,4 +1,4 @@
-package wren
+package vm
 
 // Port of wren_debug.c (the parts used outside of debug builds).
 

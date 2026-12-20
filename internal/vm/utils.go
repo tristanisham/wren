@@ -1,4 +1,4 @@
-package wren
+package vm
 
 // Port of wren_utils.c.
 

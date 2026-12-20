@@ -1,4 +1,4 @@
-package wren
+package vm
 
 import (
 	"math"
@@ -1538,7 +1538,11 @@ func primSystemGC(vm *VM, args []Value) bool {
 
 func primSystemWriteString(vm *VM, args []Value) bool {
 	if vm.config.WriteFn != nil {
-		vm.config.WriteFn(vm, cString(args[1].asCString()))
+		text := args[1].asCString()
+		if !vm.config.KeepNUL {
+			text = cString(text)
+		}
+		vm.config.WriteFn(vm, text)
 	}
 
 	args[0] = args[1]

@@ -29,7 +29,7 @@
 // SOFTWARE.
 //
 
-package wren
+package vm
 
 const expInvLn2N = 0x1.71547652b82fep0 * 128
 const expNegln2hiN = -0x1.62e42fefa0000p-8

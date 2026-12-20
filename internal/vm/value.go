@@ -1,4 +1,4 @@
-package wren
+package vm
 
 import (
 	"math"
@@ -240,7 +240,10 @@ type Method struct {
 	primitive Primitive
 	foreign   ForeignMethodFn
 	finalizer FinalizerFn
-	closure   *ObjClosure
+	// finalizerValue is the finalizer for foreign classes whose instances
+	// hold Go values (ForeignClassMethods.FinalizeValue).
+	finalizerValue func(value any)
+	closure        *ObjClosure
 }
 
 // ObjClass is a class (including metaclasses).
@@ -259,7 +262,8 @@ func (*ObjClass) objType() ObjType { return objClass }
 // host application.
 type ObjForeign struct {
 	Obj
-	data []byte
+	data  []byte
+	value any // Go value, for SetSlotNewForeignValue
 }
 
 func (*ObjForeign) objType() ObjType { return objForeign }

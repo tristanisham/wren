@@ -1,4 +1,4 @@
-package wren
+package vm
 
 import (
 	"encoding/binary"

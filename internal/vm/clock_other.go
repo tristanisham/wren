@@ -1,6 +1,6 @@
 //go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 
-package wren
+package vm
 
 // processClock is unavailable on this platform; System.clock falls back to
 // the time elapsed since the VM was created.

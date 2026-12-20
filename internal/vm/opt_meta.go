@@ -1,4 +1,4 @@
-package wren
+package vm
 
 // Port of src/optional/wren_opt_meta.c.
 

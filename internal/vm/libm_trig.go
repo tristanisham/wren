@@ -1,4 +1,4 @@
-package wren
+package vm
 
 // Correctly rounded sin, cos, tan, asin, acos, atan and atan2.
 //

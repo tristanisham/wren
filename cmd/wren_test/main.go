@@ -11,7 +11,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tristanisham/wren"
+	wren "github.com/tristanisham/wren/internal/vm"
 )
 
 // Exit codes used by the test runner, from sysexits.h.

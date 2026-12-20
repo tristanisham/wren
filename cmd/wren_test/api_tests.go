@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tristanisham/wren"
+	wren "github.com/tristanisham/wren/internal/vm"
 )
 
 var testName string

@@ -1,4 +1,4 @@
-package wren
+package vm
 
 // Port of the garbage-collection parts of wren_vm.c and wren_value.c.
 //

@@ -1,4 +1,4 @@
-package wren
+package vm
 
 // Port of wren_opcodes.h. The order must match the C implementation.
 

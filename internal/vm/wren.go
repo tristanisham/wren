@@ -13,7 +13,7 @@
 //     extra ok bool.
 //   - Foreign object storage is a []byte of the requested size, the
 //     equivalent of the void* buffer the C API hands out.
-package wren
+package vm
 
 import "time"
 
@@ -128,6 +128,11 @@ type ForeignClassMethods struct {
 	//
 	// This may be nil if the foreign class does not need to finalize.
 	Finalize FinalizerFn
+
+	// FinalizeValue is like Finalize, for instances created with
+	// SetSlotNewForeignValue: it receives the Go value the object holds.
+	// It is not part of the C API.
+	FinalizeValue func(value any)
 }
 
 // BindForeignClassFn returns a pair of pointers to the foreign methods used
@@ -182,6 +187,10 @@ type Configuration struct {
 
 	// UserData is arbitrary data the host can attach to the VM.
 	UserData any
+
+	// KeepNUL passes text to WriteFn whole. By default it is cut at the first
+	// NUL byte, as the C API's const char* is. Not part of the C API.
+	KeepNUL bool
 }
 
 // InterpretResult is the outcome of interpreting or calling code.
