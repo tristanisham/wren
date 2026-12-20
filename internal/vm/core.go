@@ -1819,6 +1819,13 @@ const (
 	numOpGe
 	numOpEq
 	numOpNe
+
+	// Not operators on numbers: methods of the built-in sequence types
+	// that the interpreter calls directly.
+	numOpIterate
+	numOpIteratorValue
+	numOpSubscript
+	numOpListAdd
 )
 
 func (vm *VM) initNumOps() {
@@ -1826,10 +1833,15 @@ func (vm *VM) initNumOps() {
 		"+(_)": numOpAdd, "-(_)": numOpSub, "*(_)": numOpMul, "/(_)": numOpDiv,
 		"<(_)": numOpLt, ">(_)": numOpGt, "<=(_)": numOpLe, ">=(_)": numOpGe,
 		"==(_)": numOpEq, "!=(_)": numOpNe,
+		"iterate(_)": numOpIterate, "iteratorValue(_)": numOpIteratorValue,
+		"[_]": numOpSubscript, "add(_)": numOpListAdd,
 	}
 	for name, op := range ops {
 		symbol := vm.methodNames.find(name)
-		if symbol < 0 || vm.numClass.methods[symbol].typ != methodPrimitive {
+		if symbol < 0 {
+			panic("wren: no method " + name)
+		}
+		if op < numOpIterate && vm.numClass.methods[symbol].typ != methodPrimitive {
 			panic("wren: Num has no primitive " + name)
 		}
 		if symbol >= len(vm.numOps) {

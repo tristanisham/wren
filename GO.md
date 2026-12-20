@@ -1,15 +1,16 @@
-# Wren in pure Go: idiomatic API
+# Wren in pure Go: idiomatic API, speed-focused engine
 
 This branch adds a pure Go (no cgo) implementation of Wren 0.4.0 with an API
-designed for Go programs. It has two layers:
+designed for Go programs and an engine reworked for speed (see "Speed-focused
+engine" below). It has two layers:
 
 * **`github.com/tristanisham/wren`** (the repository root) is the public
   API: errors as values (`*CompileError`, `*RuntimeError`), output to any
   `io.Writer`, modules loaded from an `fs.FS`, cancellation with
   `context.Context`, Go functions as Wren methods, Go values inside foreign
   objects, and automatic conversion between Wren and Go values.
-* **`internal/vm`** is the engine: the same function-for-function port of the
-  C VM as on the `claude/confident-ride-fh8dzu` branch, which passes the whole
+* **`internal/vm`** is the engine: it started as the function-for-function
+  port of the C VM on the `claude/confident-ride-fh8dzu` branch, which passes the whole
   official test suite with output identical to the C build. It is internal,
   so it can change without breaking users of the public API.
 
@@ -93,6 +94,37 @@ Small additions, none of which change the behavior of Wren code: foreign
 objects can hold a Go value (`SetSlotNewForeignValue`, with a finalizer that
 receives it), `Interrupt`/`ClearInterrupt`, `GetSlotGo`/`SetSlotGo`
 conversions, and a `KeepNUL` option for output.
+
+### Speed-focused engine
+
+The engine keeps the C implementation's compiler, bytecode and core library,
+so Wren code behaves the same (the official suite passes in full, with output
+identical to the C build), but its internals are reworked for Go:
+
+* **Values** are 16 bytes: an `unsafe.Pointer` and NaN-tagged bits that also
+  carry the object's type, instead of an interface plus bits (24 bytes).
+  Type tests are one comparison and an object's class is one load. The
+  conversions to concrete object types are still checked.
+* **The interpreter loop** keeps the stack and stack top in locals, pushes
+  and pops call frames inline, computes `+ - * / < > <= >= == !=` on two
+  numbers and string equality inline, calls the iteration, subscript and
+  `add` primitives of List, Map and Range directly (these classes cannot be
+  subclassed, so this is what method lookup would find), and handles the
+  most common instruction pairs (load then call, compare then jump, return
+  then call, ...) without going back through the dispatch switch.
+* **Bytecode and stack slots are read without bounds checks** in the
+  interpreter loop, as in C: the compiler emits only in-range operands and
+  jumps and sizes every function's stack. Build with `-tags wren_checked`
+  for ordinary bounds-checked indexing; the test suite passes both ways, and
+  under the race detector's `checkptr` instrumentation.
+* Method table entries are 32 bytes instead of 48, instances with up to 8
+  fields are one allocation, lists double their capacity like C, and map
+  probing uses a mask instead of a modulo.
+
+Garbage collection is Go's. Scripts that allocate heavily pay for it: on the
+`for` benchmark, which builds a million-element list, the run takes about
+half as long with `GOGC=off`. The package leaves GC settings to the host
+program (`debug.SetGCPercent`, `debug.SetMemoryLimit`, `GOGC`).
 
 ## Engine layout (internal/vm)
 
@@ -181,6 +213,7 @@ them.
 * **`System.clock`** uses `getrusage` (process CPU time, like `clock()`) on
   Linux, macOS and the BSDs. Other platforms report the time since the VM
   was created.
-* **Speed**: on the bundled benchmarks it is about 1.5–3x slower than the C
-  build. The correctly rounded trigonometric functions take about 55–100 ns
+* **Speed**: see the benchmark table in the commit history and the
+  "Speed-focused engine" section; most benchmarks run in 1.0–1.5x the C
+  build's time, allocation-heavy ones up to about 3x. The correctly rounded trigonometric functions take about 55–100 ns
   per call, against about 8 ns for Go's `math.Sin`.

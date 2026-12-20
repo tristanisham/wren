@@ -27,8 +27,8 @@ func TestObjHeaderFirst(t *testing.T) {
 			t.Errorf("%s.Obj is at offset %d, want 0", name, off)
 		}
 	}
-	if n := unsafe.Sizeof(Value{}); n != 16 {
-		t.Errorf("Value is %d bytes, want 16", n)
+	if n, want := unsafe.Sizeof(Value{}), unsafe.Sizeof(uintptr(0))+8; n != want {
+		t.Errorf("Value is %d bytes, want %d (a pointer and a uint64)", n, want)
 	}
 	// Every ObjType must fit in objTypeMask.
 	if int(objUpvalue) > objTypeMask {

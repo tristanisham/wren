@@ -708,7 +708,13 @@ func findEntry(entries []MapEntry, capacity uint32, key Value) (int, bool) {
 		return -1, false
 	}
 
-	startIndex := hashValue(key) % capacity
+	// The capacity is always a power of two (it starts at minCapacity and
+	// only doubles or halves), so the modulo is a mask.
+	mask := capacity - 1
+	if capacity&mask != 0 {
+		panic("wren: map capacity is not a power of two")
+	}
+	startIndex := hashValue(key) & mask
 	index := startIndex
 	tombstone := -1
 
@@ -733,7 +739,7 @@ func findEntry(entries []MapEntry, capacity uint32, key Value) (int, bool) {
 			return int(index), true
 		}
 
-		index = (index + 1) % capacity
+		index = (index + 1) & mask
 		if index == startIndex {
 			break
 		}
