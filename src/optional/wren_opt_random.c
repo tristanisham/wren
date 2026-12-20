@@ -43,26 +43,51 @@ static void randomAllocate(WrenVM* vm)
   well->index = 0;
 }
 
+// The Go port targets Linux and follows the fork's glibc seed expansion.
+#if defined(__CCGO__)
+static void seedWell(Well512* well, uint32_t seed)
+{
+  uint32_t words[360];
+  words[0] = seed ? seed : 1;
+  for (int i = 1; i < 31; i++)
+  {
+    int64_t word = (16807LL * (int32_t)words[i - 1]) % 2147483647;
+    words[i] = (uint32_t)(word < 0 ? word + 2147483647 : word);
+  }
+  for (int i = 31; i < 34; i++) words[i] = words[i - 31];
+  for (int i = 34; i < 360; i++) words[i] = words[i - 31] + words[i - 3];
+  for (int i = 0; i < 16; i++) well->state[i] = words[i + 344] >> 1;
+}
+#endif
+
 static void randomSeed0(WrenVM* vm)
 {
   Well512* well = (Well512*)wrenGetSlotForeign(vm, 0);
 
+#if defined(__CCGO__)
+  seedWell(well, (uint32_t)time(NULL));
+#else
   srand((uint32_t)time(NULL));
   for (int i = 0; i < 16; i++)
   {
     well->state[i] = rand();
   }
+#endif
 }
 
 static void randomSeed1(WrenVM* vm)
 {
   Well512* well = (Well512*)wrenGetSlotForeign(vm, 0);
 
+#if defined(__CCGO__)
+  seedWell(well, (uint32_t)wrenGetSlotDouble(vm, 1));
+#else
   srand((uint32_t)wrenGetSlotDouble(vm, 1));
   for (int i = 0; i < 16; i++)
   {
     well->state[i] = rand();
   }
+#endif
 }
 
 static void randomSeed16(WrenVM* vm)

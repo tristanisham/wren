@@ -1,3 +1,5 @@
+> **Pure Go port:** [Build, embed, and verify Wren without cgo](GO-COMPAT.md).
+
 ## Wren is a small, fast, class-based concurrent scripting language
 
 Think Smalltalk in a Lua-sized package with a dash of Erlang and wrapped up in

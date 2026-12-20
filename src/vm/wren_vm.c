@@ -731,7 +731,8 @@ static Value resolveModule(WrenVM* vm, Value name)
 static Value importModule(WrenVM* vm, Value name)
 {
   name = resolveModule(vm, name);
-  
+  if (IS_NULL(name)) return NULL_VAL;
+
   // If the module is already loaded, we don't need to do anything.
   Value existing = wrenMapGet(vm->modules, name);
   if (!IS_UNDEFINED(existing)) return existing;

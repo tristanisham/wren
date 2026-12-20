@@ -7,7 +7,7 @@ from collections import defaultdict
 from os import listdir
 from os.path import abspath, basename, dirname, isdir, isfile, join, realpath, relpath, splitext
 import re
-from subprocess import Popen, PIPE
+from subprocess import Popen, PIPE, TimeoutExpired, run
 import sys
 from threading import Timer
 import platform
@@ -15,18 +15,30 @@ import platform
 
 parser = ArgumentParser()
 parser.add_argument('--suffix', default='')
+parser.add_argument('--binary', metavar='PATH',
+                    help='run a custom Wren test binary instead of bin/wren_test')
+parser.add_argument('--reference', metavar='PATH',
+                    help='also compare exact output and exit status to a reference binary')
+parser.add_argument('--no-api', action='store_true',
+                    help='skip fixtures requiring upstream host API bindings')
 parser.add_argument('suite', nargs='?')
 
 args = parser.parse_args(sys.argv[1:])
+
+if args.reference:
+  args.reference = abspath(args.reference)
+  if not isfile(args.reference):
+    parser.error('reference binary not found: ' + args.reference)
 
 config = args.suffix.lstrip('_d')
 is_debug = args.suffix.startswith('_d')
 
 WREN_DIR = dirname(dirname(realpath(__file__)))
-WREN_APP = join(WREN_DIR, 'bin', 'wren_test' + args.suffix)
+WREN_APP = abspath(args.binary) if args.binary else join(
+    WREN_DIR, 'bin', 'wren_test' + args.suffix)
 
 WREN_APP_WITH_EXT = WREN_APP
-if platform.system() == "Windows":
+if not args.binary and platform.system() == "Windows":
   WREN_APP_WITH_EXT += ".exe"
 
 if not isfile(WREN_APP_WITH_EXT):
@@ -169,8 +181,32 @@ class Test:
         self.fail("Timed out.")
       else:
         self.validate(type == "example", proc.returncode, out, err)
+        if args.reference:
+          self.compare_reference(proc.returncode, out, err)
     finally:
       timer.cancel()
+
+
+  def compare_reference(self, exit_code, out, err):
+    try:
+      reference = run([args.reference, self.path], input=self.input_bytes or b'',
+                      stdout=PIPE, stderr=PIPE, timeout=5)
+    except (OSError, TimeoutExpired) as error:
+      self.fail("Could not run reference: {0}", error)
+      return
+
+    if exit_code != reference.returncode:
+      self.fail("Reference exit code {0} differs from actual {1}.",
+                reference.returncode, exit_code)
+    for name, expected, actual in (('stdout', reference.stdout, out),
+                                   ('stderr', reference.stderr, err)):
+      expected = expected.replace(b'\r\n', b'\n')
+      actual = actual.replace(b'\r\n', b'\n')
+      if actual != expected:
+        limit = min(len(expected), len(actual))
+        offset = next((i for i in range(limit) if expected[i] != actual[i]), limit)
+        self.fail("Reference {0} differs at byte {1}: expected {2!r}, got {3!r}.",
+                  name, offset, expected[offset:offset + 80], actual[offset:offset + 80])
 
 
   def validate(self, is_example, exit_code, out, err):
@@ -405,7 +441,8 @@ def run_example(path):
 
 
 walk(join(WREN_DIR, 'test'), run_test, ignored=['api', 'benchmark'])
-walk(join(WREN_DIR, 'test', 'api'), run_api_test)
+if not args.no_api:
+  walk(join(WREN_DIR, 'test', 'api'), run_api_test)
 walk(join(WREN_DIR, 'example'), run_example)
 
 print_line()
