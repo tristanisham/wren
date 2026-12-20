@@ -213,7 +213,36 @@ them.
 * **`System.clock`** uses `getrusage` (process CPU time, like `clock()`) on
   Linux, macOS and the BSDs. Other platforms report the time since the VM
   was created.
-* **Speed**: see the benchmark table in the commit history and the
-  "Speed-focused engine" section; most benchmarks run in 1.0–1.5x the C
-  build's time, allocation-heavy ones up to about 3x. The correctly rounded trigonometric functions take about 55–100 ns
+* **Speed**: see "Benchmarks" below. The correctly rounded trigonometric functions take about 55–100 ns
   per call, against about 8 ns for Go's `math.Sin`.
+
+## Benchmarks
+
+The bundled benchmarks (`test/benchmark`), best of 5 runs each, wall-clock
+time of the `wren_test` runner, on a 4-core x86-64 Linux container. C is
+upstream's release build (`make config=release_64bit`: GCC 13.3, `-O2`, NaN
+tagging, computed goto). All Go builds use Go 1.27.5 with default settings
+(`GOGC=100`). Ratios are time relative to C (lower is faster). Repeated runs
+vary by up to about 10%.
+
+| benchmark          |      C |    1:1 port | idiomatic API | this branch |
+| ------------------ | -----: | ----------: | ------------: | ----------: |
+| fib                | 0.186s |  2.09x |  2.05x | 0.96x |
+| for                | 0.072s |  3.96x |  4.21x | 3.12x |
+| method_call        | 0.100s |  1.94x |  1.93x | 1.18x |
+| delta_blue         | 0.102s |  2.03x |  1.98x | 1.39x |
+| binary_trees       | 0.193s |  1.85x |  1.82x | 1.32x |
+| binary_trees_gc    | 0.808s |  1.45x |  1.45x | 0.31x |
+| fibers             | 0.040s |  2.13x |  2.10x | 1.62x |
+| map_numeric        | 1.061s |  1.90x |  1.86x | 1.33x |
+| map_string         | 0.137s |  1.71x |  1.80x | 1.61x |
+| string_equals      | 0.166s |  2.30x |  2.18x | 1.19x |
+| api_call           | 0.050s |  1.84x |  1.91x | 1.09x |
+| api_foreign_method | 0.331s |  1.62x |  1.62x | 1.28x |
+
+`binary_trees_gc` calls `System.gc()` 3000 times. C walks and frees the heap
+each time; this branch has no foreign objects to finalize there, so it
+skips the walk (Go frees memory on its own schedule). It is not a
+like-for-like comparison. `for` is dominated by Go's garbage collector
+(about 1.9x C with `GOGC=off`).
+
