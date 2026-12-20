@@ -1,4 +1,4 @@
-> **Pure Go port:** [Build, embed, and verify Wren without cgo](GO-COMPAT.md).
+> **Go embedding:** [Use Wren with a Go-native API](GO.md). The [slot-based API and build documentation](GO-COMPAT.md) are also available.
 
 ## Wren is a small, fast, class-based concurrent scripting language
 
