@@ -11,7 +11,7 @@ core library and the `meta` and `random` modules.
 | `claude/confident-ride-fh8dzu` | Function-for-function Go port of the C VM |
 | `claude/confident-ride-fh8dzu-idiomatic` | Go embedding API with the reference engine |
 | `claude/confident-ride-fh8dzu-fast` | Go engine optimized for speed |
-| `master` | Go library, scripts, tests and tooling |
+| `main` | Go library, scripts, tests and tooling |
 
 ## Embedding API
 

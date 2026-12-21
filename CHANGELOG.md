@@ -1,4 +1,17 @@
-## 0.4.0
+## v0.0.1 — Wren for Go
+
+This first Go module release implements Wren 0.4.0 in pure Go. It requires
+Go 1.27 or newer and has no external dependencies.
+
+- Run Wren scripts, call Wren methods from Go, and expose Go functions and objects to Wren.
+- Load modules from an `fs.FS`, route output to an `io.Writer`, and cancel execution with a context.
+- Use typed numeric conversions or the slot API to work with Wren values in place.
+- Reduce allocations for VM startup, Go calls, fibers, scalar lists and dense numeric maps.
+
+See the [README](README.md) for examples and [GO.md](GO.md) for benchmarks
+and compatibility notes.
+
+## Upstream Wren 0.4.0
 
 ### Language
 - Add `continue` keyword

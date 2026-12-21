@@ -14,11 +14,11 @@ There are no third-party dependencies, C libraries, or build flags.
 From the directory containing your project's `go.mod`, run
 
 ```sh
-go get github.com/tristanisham/wren@master
+go get github.com/tristanisham/wren@v0.0.1
 ```
 
-Go records the revision it downloads in your `go.mod`. Use `@master` because
-the older tags and the `main` branch contain the original C implementation.
+The Go module has its own version numbers. Release `v0.0.1` implements
+Wren 0.4.0. The original C implementation lives on the `archive` branch.
 
 ## Calling Wren from Go
 
