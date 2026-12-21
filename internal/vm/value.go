@@ -304,7 +304,7 @@ type ObjFiber struct {
 func (*ObjFiber) objType() ObjType { return objFiber }
 
 // MethodType is the kind of implementation behind a method slot.
-type MethodType int
+type MethodType uint8
 
 const (
 	methodPrimitive MethodType = iota
@@ -312,11 +312,20 @@ const (
 	methodForeign
 	methodBlock
 	methodNone
+
+	// Not in the C implementation: methods written in Wren whose code
+	// starts with LOAD_FIELD_THIS field; RETURN (a getter) or LOAD_LOCAL_1;
+	// STORE_FIELD_THIS field; RETURN (a setter). The interpreter does what
+	// that code does without a call frame. closure is still set.
+	methodGetter
+	methodSetter
 )
 
 // Method is an entry in a class's method table.
 type Method struct {
-	typ       MethodType
+	typ MethodType
+	// field is the field a methodGetter or methodSetter reads or writes.
+	field     uint8
 	primitive Primitive
 	closure   *ObjClosure
 	// ext holds what only foreign methods need, to keep the entries of

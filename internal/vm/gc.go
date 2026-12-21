@@ -114,8 +114,8 @@ func (vm *VM) blackenClass(classObj *ObjClass) {
 
 	// Method function objects.
 	for i := range classObj.methods {
-		if classObj.methods[i].typ == methodBlock {
-			vm.grayClosure(classObj.methods[i].closure)
+		if c := classObj.methods[i].closure; c != nil {
+			vm.grayClosure(c)
 		}
 	}
 

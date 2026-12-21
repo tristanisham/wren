@@ -61,6 +61,13 @@ var referenceTests = []struct {
 		stderr: "",
 		result: ResultSuccess,
 	},
+	{
+		name:   "getters_setters",
+		source: getterSetterSource,
+		stdout: "1\nnull\n5\n5\nwhy\nwhy\n5\n7\n7\n7\nwhy\nB.x 2\n3\n4\n4\n10\n10\nB.x 11\n11\nwhy\n10\nfiber\nfiber\nnull\n",
+		stderr: "A does not implement 'x(_)'.\n[./test line 55] in (script)\n",
+		result: ResultRuntimeError,
+	},
 }
 
 func TestReferenceOutput(t *testing.T) {
@@ -177,4 +184,64 @@ for (i in 1..3) {
   for (z in [k, h]) System.print(z)
 }
 for (i in null) System.print("x")
+`
+
+// getterSetterSource exercises methods the interpreter runs as getters and
+// setters without a call frame (methodGetter and methodSetter), with
+// inherited fields and super calls.
+const getterSetterSource = `class A {
+  construct new(x) { _x = x }
+  x { _x }
+  x=(v) { _x = v }
+  y { _y }
+  y=(v) { _y = v }
+  long {
+    return _x
+  }
+  setAndMore(a, b) { _x = a }
+  getWithArg(a) { _x }
+  getWithParens() { _y }
+}
+class B is A {
+  construct new(x, z) {
+    super(x)
+    _z = z
+  }
+  z { _z }
+  z=(v) { _z = v }
+  x { "B.x " + super.x.toString }
+}
+var a = A.new(1)
+System.print(a.x)
+System.print(a.y)
+System.print(a.x = 5)
+System.print(a.x)
+System.print(a.y = "why")
+System.print(a.y)
+System.print(a.long)
+System.print(a.setAndMore(7, 8))
+System.print(a.x)
+System.print(a.getWithArg(9))
+System.print(a.getWithParens())
+var b = B.new(2, 3)
+System.print(b.x)
+System.print(b.z)
+System.print(b.z = 4)
+System.print(b.z)
+System.print(b.y = 10)
+System.print(b.y)
+b.x = 11
+System.print(b.x)
+System.print(b.long)
+var list = [a, b]
+for (o in list) System.print(o.y)
+var f = Fiber.new { a.x = "fiber" }
+System.print(f.call())
+System.print(a.x)
+class C {
+  construct new() {}
+  v { _v }
+}
+System.print(C.new().v)
+System.print(a.x(1))
 `

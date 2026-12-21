@@ -182,6 +182,19 @@ func (vm *VM) bindMethodValue(methodType Code, symbol int, module *ObjModule, cl
 
 		// Patch up the bytecode now that we know the superclass.
 		bindMethodCode(classObj, method.closure.fn)
+
+		// The field indices are final now.
+		code := method.closure.fn.code
+		switch {
+		case len(code) >= 3 && Code(code[0]) == opLoadFieldThis &&
+			Code(code[2]) == opReturn:
+			method.typ = methodGetter
+			method.field = code[1]
+		case len(code) >= 4 && Code(code[0]) == opLoadLocal1 &&
+			Code(code[1]) == opStoreFieldThis && Code(code[3]) == opReturn:
+			method.typ = methodSetter
+			method.field = code[2]
+		}
 	}
 
 	bindMethod(vm, classObj, symbol, method)
@@ -1353,6 +1366,17 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 					goto runtimeErr
 				}
 				stack, sp = fiber.stack, fiber.stackTop
+
+			case methodGetter:
+				// The receiver of a method that uses fields is an instance.
+				*slotAt(stack, argStart) = slotAt(stack, argStart).asInstance().fields[method.field]
+				sp = argStart + 1
+
+			case methodSetter:
+				value := *slotAt(stack, argStart+1)
+				slotAt(stack, argStart).asInstance().fields[method.field] = value
+				*slotAt(stack, argStart) = value
+				sp = argStart + 1
 
 			case methodBlock:
 				if vm.interrupt.Load() != nil && vm.interrupted(fiber) {
