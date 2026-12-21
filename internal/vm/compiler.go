@@ -2679,7 +2679,7 @@ func getByteCountForArguments(bytecode []byte, constants []Value, ip int) int {
 
 	case opSuper0, opSuper1, opSuper2, opSuper3, opSuper4, opSuper5, opSuper6,
 		opSuper7, opSuper8, opSuper9, opSuper10, opSuper11, opSuper12,
-		opSuper13, opSuper14, opSuper15, opSuper16:
+		opSuper13, opSuper14, opSuper15, opSuper16, opForIter:
 		return 4
 
 	case opClosure:
@@ -2808,6 +2808,21 @@ func (c *compiler) forStatement() {
 	l := &loop{}
 	c.startLoop(l)
 
+	// FOR_ITER (not in the C implementation) does what the code after it
+	// does, for the built-in List and Range, whose iterate(_) and
+	// iteratorValue(_) cannot be redefined: it advances the iterator, exits
+	// the loop or pushes the value, and jumps to the body. For any other
+	// sequence, or an iterator those methods would reject, it does nothing
+	// and the code after it runs. Its operands are the two slots, then the
+	// offsets of the body and of the exit JUMP_IF from the end of the
+	// operands.
+	c.emitOp(opForIter)
+	c.emitByte(seqSlot)
+	c.emitByte(iterSlot)
+	bodyOffset := c.emitByte(0)
+	jumpIfOffset := c.emitByte(0)
+	forIterEnd := len(c.fn.code)
+
 	// Advance the iterator by calling the ".iterate" method on the sequence.
 	c.loadLocal(seqSlot)
 	c.loadLocal(iterSlot)
@@ -2815,12 +2830,15 @@ func (c *compiler) forStatement() {
 	// Update and test the iterator.
 	c.callMethod(1, "iterate(_)")
 	c.emitByteArg(opStoreLocal, iterSlot)
+	c.fn.code[jumpIfOffset] = byte(len(c.fn.code) - forIterEnd)
 	c.testExitLoop()
 
 	// Get the current value in the sequence by calling ".iteratorValue".
 	c.loadLocal(seqSlot)
 	c.loadLocal(iterSlot)
 	c.callMethod(1, "iteratorValue(_)")
+	// At most 20 bytes of code between, so the offsets fit in a byte.
+	c.fn.code[bodyOffset] = byte(len(c.fn.code) - forIterEnd)
 
 	// Bind the loop variable in its own scope. This ensures we get a fresh
 	// variable each iteration so that closures for it don't all see the

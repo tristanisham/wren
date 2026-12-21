@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 )
@@ -841,6 +842,89 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			sp--
 			if isFalsyValue(*slotAt(stack, sp)) {
 				ip += offset
+			}
+
+		case opForIter:
+			// See forStatement in the compiler. This computes exactly what
+			// primListIterate/primRangeIterate and the iteratorValue
+			// primitives would, in the cases where they cannot fail;
+			// otherwise it falls through to the generic code.
+			seq := *slotAt(stack, stackStart+int(codeAt(code, ip)))
+			iterSlot := slotAt(stack, stackStart+int(codeAt(code, ip+1)))
+			iter := *iterSlot
+			end := ip + 4
+			if !iter.isNull() && !iter.isNum() {
+				ip = end
+				continue
+			}
+			switch {
+			case seq.is(objList):
+				list := seq.asList()
+				var next int
+				if iter.isNull() {
+					if len(list.elements) == 0 {
+						goto forIterExit
+					}
+					next = 0
+				} else {
+					index := iter.asNum()
+					if math.Trunc(index) != index {
+						// Not an integer: the generic code reports it.
+						ip = end
+						continue
+					}
+					if index < 0 || index >= float64(len(list.elements)-1) {
+						goto forIterExit
+					}
+					next = int(index) + 1
+				}
+				*iterSlot = numVal(float64(next))
+				*slotAt(stack, sp) = list.elements[next]
+				sp++
+				ip = end + int(codeAt(code, ip+2))
+				continue
+
+			case seq.is(objRange):
+				r := seq.asRange()
+				if r.from == r.to && !r.isInclusive {
+					goto forIterExit
+				}
+				var iterator float64
+				if iter.isNull() {
+					iterator = r.from
+				} else {
+					iterator = iter.asNum()
+					if r.from < r.to {
+						iterator++
+						if iterator > r.to {
+							goto forIterExit
+						}
+					} else {
+						iterator--
+						if iterator < r.to {
+							goto forIterExit
+						}
+					}
+					if !r.isInclusive && iterator == r.to {
+						goto forIterExit
+					}
+				}
+				*iterSlot = numVal(iterator)
+				*slotAt(stack, sp) = numVal(iterator)
+				sp++
+				ip = end + int(codeAt(code, ip+2))
+				continue
+
+			default:
+				ip = end
+				continue
+			}
+		forIterExit:
+			// What STORE_LOCAL and JUMP_IF do with a false result.
+			*iterSlot = falseVal
+			{
+				j := end + int(codeAt(code, ip+3)) + 1
+				ip = j + 2 + (int(codeAt(code, j))<<8 | int(codeAt(code, j+1)))
 			}
 
 		case opAnd:

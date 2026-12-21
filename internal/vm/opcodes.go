@@ -83,6 +83,9 @@ const (
 	opImportModule
 	opImportVariable
 	opEnd
+
+	// Not in the C implementation. See forStatement in the compiler.
+	opForIter
 )
 
 // stackEffects is the net change in stack size each instruction causes.
@@ -164,4 +167,5 @@ var stackEffects = [...]int{
 	opImportModule:     1,
 	opImportVariable:   1,
 	opEnd:              0,
+	opForIter:          0,
 }

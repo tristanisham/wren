@@ -695,6 +695,10 @@ func hashObject(object Object) uint32 {
 
 func hashValue(value Value) uint32 {
 	if value.isObj() {
+		if value.isString() {
+			// The common case, without going through an interface.
+			return value.asString().hash
+		}
 		return hashObject(value.object())
 	}
 	return hashBits(value.bits)
