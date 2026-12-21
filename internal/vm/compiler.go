@@ -293,14 +293,12 @@ type compiler struct {
 	parent *compiler
 
 	// The currently in scope local variables.
-	locals [maxLocals]local
-
-	// The number of local variables currently in scope.
-	numLocals int
+	locals        []local
+	initialLocals [4]local
 
 	// The upvalues that this function has captured from outer scopes. The
 	// count of them is stored in numUpvalues.
-	upvalues [maxUpvalues]compilerUpvalue
+	upvalues []compilerUpvalue
 
 	// The current level of block scope nesting, where zero is no nesting. A
 	// -1 here means top-level code is being compiled and there is no block
@@ -471,8 +469,9 @@ func initCompiler(c *compiler, p *parser, parent *compiler, isMethod bool) {
 	// we use an empty name. That way references to "this" inside a function
 	// walks up the parent chain to find a method enclosing the function,
 	// which is correct.
-	c.numLocals = 1
-	c.numSlots = c.numLocals
+	c.locals = c.initialLocals[:1]
+	c.upvalues = nil
+	c.numSlots = len(c.locals)
 
 	if isMethod {
 		c.locals[0].name = "this"
@@ -492,7 +491,7 @@ func initCompiler(c *compiler, p *parser, parent *compiler, isMethod bool) {
 
 	c.numAttributes = 0
 	c.attributes = newMap(p.vm)
-	c.fn = newFunction(p.vm, p.module, c.numLocals)
+	c.fn = newFunction(p.vm, p.module, len(c.locals))
 }
 
 // Lexing ---------------------------------------------------------------------
@@ -1309,12 +1308,8 @@ func (c *compiler) emitConstant(value Value) {
 // addLocal creates a new local variable with name. Assumes the current
 // scope is local and the name is unique.
 func (c *compiler) addLocal(name string) int {
-	l := &c.locals[c.numLocals]
-	l.name = name
-	l.depth = c.scopeDepth
-	l.isUpvalue = false
-	c.numLocals++
-	return c.numLocals - 1
+	c.locals = append(c.locals, local{name: name, depth: c.scopeDepth})
+	return len(c.locals) - 1
 }
 
 // declareVariable declares a variable in the current scope whose name is
@@ -1349,7 +1344,7 @@ func (c *compiler) declareVariable(tok *token) int {
 
 	// See if there is already a variable with this name declared in the
 	// current scope. (Outer scopes are OK: those get shadowed.)
-	for i := c.numLocals - 1; i >= 0; i-- {
+	for i := len(c.locals) - 1; i >= 0; i-- {
 		l := &c.locals[i]
 
 		// Once we escape this scope and hit an outer one, we can stop.
@@ -1363,7 +1358,7 @@ func (c *compiler) declareVariable(tok *token) int {
 		}
 	}
 
-	if c.numLocals == maxLocals {
+	if len(c.locals) == maxLocals {
 		c.error("Cannot declare more than %d variables in one scope.", maxLocals)
 		return -1
 	}
@@ -1404,7 +1399,7 @@ func (c *compiler) pushScope() { c.scopeDepth++ }
 //
 // Returns the number of local variables that were eliminated.
 func (c *compiler) discardLocals(depth int) int {
-	l := c.numLocals - 1
+	l := len(c.locals) - 1
 	for l >= 0 && c.locals[l].depth >= depth {
 		// If the local was closed over, make sure the upvalue gets closed
 		// when it goes out of scope on the stack. We use emitByte() and not
@@ -1418,7 +1413,7 @@ func (c *compiler) discardLocals(depth int) int {
 		l--
 	}
 
-	return c.numLocals - l - 1
+	return len(c.locals) - l - 1
 }
 
 // popScope closes the last pushed block scope and discards any local
@@ -1426,7 +1421,7 @@ func (c *compiler) discardLocals(depth int) int {
 // statement context where no temporaries are still on the stack.
 func (c *compiler) popScope() {
 	popped := c.discardLocals(c.scopeDepth)
-	c.numLocals -= popped
+	c.locals = c.locals[:len(c.locals)-popped]
 	c.numSlots -= popped
 	c.scopeDepth--
 }
@@ -1436,7 +1431,7 @@ func (c *compiler) popScope() {
 func (c *compiler) resolveLocal(name string) int {
 	// Look it up in the local scopes. Look in reverse order so that the most
 	// nested variable is found first and shadows outer ones.
-	for i := c.numLocals - 1; i >= 0; i-- {
+	for i := len(c.locals) - 1; i >= 0; i-- {
 		if c.locals[i].name == name {
 			return i
 		}
@@ -1457,9 +1452,12 @@ func (c *compiler) addUpvalue(isLocal bool, index int) int {
 	}
 
 	// If we got here, it's a new upvalue.
-	c.upvalues[c.fn.numUpvalues].isLocal = isLocal
-	c.upvalues[c.fn.numUpvalues].index = index
-	c.fn.numUpvalues++
+	if len(c.upvalues) == maxUpvalues {
+		c.error("Cannot capture more than %d variables.", maxUpvalues)
+		return 0
+	}
+	c.upvalues = append(c.upvalues, compilerUpvalue{isLocal: isLocal, index: index})
+	c.fn.numUpvalues = len(c.upvalues)
 	return c.fn.numUpvalues - 1
 }
 
@@ -2796,7 +2794,7 @@ func (c *compiler) forStatement() {
 	// Verify that there is space to hidden local variables.
 	// Note that we expect only two addLocal calls next to each other in the
 	// following code.
-	if c.numLocals+2 > maxLocals {
+	if len(c.locals)+2 > maxLocals {
 		c.error("Cannot declare more than %d variables in one scope. (Not enough space for for-loops internal variables)",
 			maxLocals)
 		return
@@ -3621,8 +3619,8 @@ func (c *compiler) emitAttributes(attributes *ObjMap) {
 			c.callMethod(0, "new()")
 
 			items := itemEntry.value.asList()
-			for _, item := range items.elements {
-				c.emitConstant(item)
+			for i := range items.count() {
+				c.emitConstant(items.at(i))
 				c.callMethod(1, "addCore_(_)")
 			}
 

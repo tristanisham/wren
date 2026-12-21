@@ -93,10 +93,10 @@ func (c *toGo) value(v Value) any {
 		if s, ok := c.lists[list]; ok {
 			return s
 		}
-		s := make([]any, len(list.elements))
+		s := make([]any, list.count())
 		c.lists[list] = s
-		for i, e := range list.elements {
-			s[i] = c.value(e)
+		for i := range s {
+			s[i] = c.value(list.at(i))
 		}
 		return s
 	case v.isMap():
@@ -106,7 +106,8 @@ func (c *toGo) value(v Value) any {
 		}
 		gm := make(map[any]any, m.count)
 		c.maps[m] = gm
-		for _, e := range m.entries {
+		for i := range m.capacity {
+			e := m.entryAt(i)
 			if e.key.isUndefined() {
 				continue
 			}
@@ -159,7 +160,7 @@ func (c *fromGo) value(v any, depth int) (Value, error) {
 	case bool:
 		return boolVal(x), nil
 	case float64:
-		return numVal(x), nil
+		return hostNumber(x), nil
 	case int:
 		if !ExactInt64(int64(x)) {
 			return nullVal, inexact(x)
@@ -195,7 +196,7 @@ func (c *fromGo) value(v any, depth int) (Value, error) {
 		}
 		return numVal(float64(rv.Uint())), nil
 	case reflect.Float32, reflect.Float64:
-		return numVal(rv.Float()), nil
+		return hostNumber(rv.Float()), nil
 	case reflect.String:
 		return newStringVal(c.vm, rv.String()), nil
 	case reflect.Slice, reflect.Array:

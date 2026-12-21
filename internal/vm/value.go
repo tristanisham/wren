@@ -2,6 +2,7 @@ package vm
 
 import (
 	"math"
+	"slices"
 	"unsafe"
 )
 
@@ -10,10 +11,8 @@ import (
 // The C implementation stores every value in a single NaN-tagged 64-bit word.
 // Go's garbage collector cannot see pointers hidden inside integers, so a
 // Value here is a small struct: the NaN-tagged bits for numbers and the
-// singleton values (null, true, false, undefined), plus an interface holding
-// the object pointer for heap objects. Keeping the exact NaN-tagged bit
-// patterns for non-object values means hashing, identity and map ordering
-// behave exactly like the reference C build (which uses NaN tagging).
+// singleton values (null, true, false, undefined), plus a GC-visible pointer
+// for heap objects. Scalar identity is bitwise, including the sign of zero.
 
 const (
 	signBit uint64 = 1 << 63
@@ -93,6 +92,18 @@ type Object interface {
 func (o *Obj) header() *Obj { return o }
 
 func numVal(n float64) Value { return Value{bits: math.Float64bits(n)} }
+
+// A NaN from Go can carry an arbitrary payload, including a Wren tag or
+// the empty-slot marker. Normalize only payloads that overlap the tag
+// space when quieted by arithmetic.
+func hostNumber(n float64) Value {
+	const quietBit = 1 << 51
+	if (math.Float64bits(n)|quietBit)&qnan == qnan {
+		return numVal(doubleNaN)
+	}
+	return numVal(n)
+}
+
 func objVal(o Object) Value {
 	return Value{p: ifaceData(o), bits: objBits | uint64(o.objType())}
 }
@@ -312,11 +323,11 @@ func (*ObjFiber) objType() ObjType { return objFiber }
 type MethodType uint8
 
 const (
-	methodPrimitive MethodType = iota
+	methodNone MethodType = iota
+	methodPrimitive
 	methodFunctionCall
 	methodForeign
 	methodBlock
-	methodNone
 
 	// Not in the C implementation: methods written in Wren whose code
 	// starts with LOAD_FIELD_THIS field; RETURN (a getter) or LOAD_LOCAL_1;
@@ -389,6 +400,10 @@ type (
 		ObjInstance
 		f [2]Value
 	}
+	instance3 struct {
+		ObjInstance
+		f [3]Value
+	}
 	instance4 struct {
 		ObjInstance
 		f [4]Value
@@ -402,7 +417,10 @@ type (
 // ObjList is a growable list of values.
 type ObjList struct {
 	Obj
+	// Only one backing slice is live. A list built from numbers, booleans
+	// and null needs no pointers for the garbage collector to trace.
 	elements []Value
+	scalars  []uint64
 }
 
 func (*ObjList) objType() ObjType { return objList }
@@ -413,13 +431,14 @@ type MapEntry struct {
 	value Value
 }
 
-// ObjMap is a hash table using open addressing and linear probing, laid out
-// exactly like the C implementation so that iteration order matches.
+// ObjMap normally uses open addressing with linear probing. Dense integer
+// keys with scalar values can use the key itself as an array index.
 type ObjMap struct {
 	Obj
 	capacity uint32
 	count    uint32
 	entries  []MapEntry
+	dense    []uint64
 }
 
 func (*ObjMap) objType() ObjType { return objMap }
@@ -435,10 +454,11 @@ type ObjRange struct {
 func (*ObjRange) objType() ObjType { return objRange }
 
 const (
-	minCapacity       = 16
-	growFactor        = 2
-	mapLoadPercent    = 75
-	initialCallFrames = 4
+	minCapacity = 16
+	growFactor  = 2
+
+	initialCallFrames = 1
+	smallStack        = 8
 )
 
 // Approximate sizes used for heap accounting (the trigger for finalizing
@@ -477,9 +497,8 @@ func bindSuperclass(vm *VM, subclass, superclass *ObjClass) {
 	}
 
 	// Inherit methods from its superclass.
-	for i := 0; i < len(superclass.methods); i++ {
-		bindMethod(vm, subclass, i, superclass.methods[i])
-	}
+	subclass.methods = slices.Clone(superclass.methods)
+	vm.bytesAllocated += len(subclass.methods) * sizeMethod
 }
 
 func newClass(vm *VM, superclass *ObjClass, numFields int, name *ObjString) *ObjClass {
@@ -500,20 +519,31 @@ func newClass(vm *VM, superclass *ObjClass, numFields int, name *ObjString) *Obj
 
 func bindMethod(vm *VM, classObj *ObjClass, symbol int, method Method) {
 	// Make sure the buffer is big enough to contain the symbol's index.
-	for symbol >= len(classObj.methods) {
-		classObj.methods = append(classObj.methods, Method{typ: methodNone})
-		vm.bytesAllocated += sizeMethod
+	if extra := symbol + 1 - len(classObj.methods); extra > 0 {
+		classObj.methods = append(classObj.methods, make([]Method, extra)...)
+		vm.bytesAllocated += extra * sizeMethod
 	}
 	classObj.methods[symbol] = method
 }
 
 func newClosure(vm *VM, fn *ObjFn) *ObjClosure {
 	vm.bytesAllocated += sizeClosure + 8*fn.numUpvalues
-	c := &ObjClosure{fn: fn}
-	c.classObj = vm.fnClass
-	if fn.numUpvalues > 0 {
-		c.upvalues = make([]*ObjUpvalue, fn.numUpvalues)
+	var c *ObjClosure
+	if fn.numUpvalues == 1 {
+		x := new(struct {
+			ObjClosure
+			captured [1]*ObjUpvalue
+		})
+		c = &x.ObjClosure
+		c.upvalues = x.captured[:]
+	} else {
+		c = &ObjClosure{}
+		if fn.numUpvalues > 0 {
+			c.upvalues = make([]*ObjUpvalue, fn.numUpvalues)
+		}
 	}
+	c.fn = fn
+	c.classObj = vm.fnClass
 	return c
 }
 
@@ -522,14 +552,28 @@ func newFiber(vm *VM, closure *ObjClosure) *ObjFiber {
 	if closure != nil {
 		stackCapacity = powerOf2Ceil(closure.fn.maxSlots + 1)
 	}
-	vm.bytesAllocated += sizeFiber + initialCallFrames*sizeFrame + stackCapacity*sizeValue
+	vm.bytesAllocated += sizeFiber + initialCallFrames*sizeFrame + max(stackCapacity, smallStack)*sizeValue
 
-	fiber := &ObjFiber{
-		stack:  make([]Value, stackCapacity),
-		frames: make([]CallFrame, initialCallFrames),
-		error:  nullVal,
-		state:  fiberOther,
+	// A short-lived fiber often runs just one frame. Keep that frame
+	// and a small stack in the same allocation as the fiber.
+	var fiber *ObjFiber
+	if stackCapacity <= smallStack {
+		x := new(struct {
+			ObjFiber
+			first [initialCallFrames]CallFrame
+			slots [smallStack]Value
+		})
+		fiber = &x.ObjFiber
+		fiber.frames = x.first[:]
+		fiber.stack = x.slots[:]
+	} else {
+		fiber = &ObjFiber{
+			stack:  make([]Value, stackCapacity),
+			frames: make([]CallFrame, initialCallFrames),
+		}
 	}
+	fiber.error = nullVal
+	fiber.state = fiberOther
 	fiber.classObj = vm.fiberClass
 
 	if closure != nil {
@@ -561,6 +605,10 @@ func (vm *VM) ensureStack(fiber *ObjFiber, needed int) {
 
 	newStack := make([]Value, capacity)
 	copy(newStack, fiber.stack)
+	// Release references in the embedded stack.
+	if len(fiber.stack) == smallStack {
+		clear(fiber.stack)
+	}
 	fiber.stack = newStack
 
 	// Open upvalues point directly into the stack; rebase them. Frames, the
@@ -606,6 +654,10 @@ func newInstance(vm *VM, classObj *ObjClass) Value {
 		x := &instance2{}
 		instance = &x.ObjInstance
 		instance.fields = x.f[:n]
+	case n == 3:
+		x := &instance3{}
+		instance = &x.ObjInstance
+		instance.fields = x.f[:]
 	case n <= 4:
 		x := &instance4{}
 		instance = &x.ObjInstance
@@ -634,32 +686,82 @@ func newList(vm *VM, numElements int) *ObjList {
 	return list
 }
 
-func listAppend(vm *VM, list *ObjList, value Value) {
-	if n := len(list.elements); n == cap(list.elements) {
-		vm.bytesAllocated += (n + 1) * sizeValue
-		// Double the capacity, like the C implementation's buffers. (append
-		// grows large slices by a quarter, which copies far more.)
-		capacity := 2 * n
-		if capacity < 4 {
-			capacity = 4
+func (l *ObjList) count() int { return len(l.elements) + len(l.scalars) }
+
+func (l *ObjList) at(i int) Value {
+	if l.scalars != nil {
+		return Value{bits: l.scalars[i]}
+	}
+	return l.elements[i]
+}
+
+// Expand once, when the first object needs a GC-visible pointer.
+func (l *ObjList) expand(vm *VM, capacity int) {
+	l.elements = make([]Value, len(l.scalars), capacity)
+	vm.bytesAllocated += cap(l.elements) * sizeValue
+	for i, bits := range l.scalars {
+		l.elements[i].bits = bits
+	}
+	l.scalars = nil
+}
+
+func (l *ObjList) set(vm *VM, i int, v Value) {
+	if l.scalars != nil {
+		if v.p == nil {
+			l.scalars[i] = v.bits
+			return
 		}
-		elements := make([]Value, n, capacity)
-		copy(elements, list.elements)
-		list.elements = elements
+		l.expand(vm, cap(l.scalars))
+	}
+	l.elements[i] = v
+}
+
+func growList[T any](vm *VM, items []T) []T {
+	n := len(items)
+	capacity := max(4, 2*n)
+	vm.bytesAllocated += (capacity - n) * sizeValue
+	next := make([]T, n, capacity)
+	copy(next, items)
+	return next
+}
+
+func listAppend(vm *VM, list *ObjList, value Value) {
+	if list.elements == nil {
+		if value.p == nil {
+			if len(list.scalars) == cap(list.scalars) {
+				list.scalars = growList(vm, list.scalars)
+			}
+			list.scalars = append(list.scalars, value.bits)
+			return
+		}
+		if list.scalars != nil {
+			list.expand(vm, max(cap(list.scalars), 2*len(list.scalars)))
+		}
+	}
+	if len(list.elements) == cap(list.elements) {
+		list.elements = growList(vm, list.elements)
 	}
 	list.elements = append(list.elements, value)
 }
 
 func listInsert(vm *VM, list *ObjList, value Value, index int) {
-	listAppend(vm, list, nullVal)
-	// Shift the existing elements down.
-	copy(list.elements[index+1:], list.elements[index:len(list.elements)-1])
-	list.elements[index] = value
+	n := list.count()
+	listAppend(vm, list, value)
+	if index == n {
+		return
+	}
+	if a := list.scalars; a != nil {
+		copy(a[index+1:], a[index:n])
+		a[index] = value.bits
+	} else {
+		copy(list.elements[index+1:], list.elements[index:n])
+		list.elements[index] = value
+	}
 }
 
 func listIndexOf(list *ObjList, value Value) int {
-	for i, item := range list.elements {
-		if valuesEqual(item, value) {
+	for i := range list.count() {
+		if valuesEqual(list.at(i), value) {
 			return i
 		}
 	}
@@ -667,12 +769,12 @@ func listIndexOf(list *ObjList, value Value) int {
 }
 
 func listRemoveAt(list *ObjList, index int) Value {
-	removed := list.elements[index]
-	n := len(list.elements)
-	copy(list.elements[index:], list.elements[index+1:])
-	// Clear the vacated slot so the removed value is not kept alive.
-	list.elements[n-1] = Value{}
-	list.elements = list.elements[:n-1]
+	removed := list.at(index)
+	if list.scalars != nil {
+		list.scalars = slices.Delete(list.scalars, index, index+1)
+	} else {
+		list.elements = slices.Delete(list.elements, index, index+1)
+	}
 	return removed
 }
 
@@ -709,7 +811,7 @@ func hashObject(object Object) uint32 {
 	case *ObjRange:
 		return hashNumber(o.from) ^ hashNumber(o.to)
 	case *ObjString:
-		return o.hash
+		return o.hashCode()
 	}
 	panic("Only immutable objects can be hashed.")
 }
@@ -718,7 +820,7 @@ func hashValue(value Value) uint32 {
 	if value.isObj() {
 		if value.isString() {
 			// The common case, without going through an interface.
-			return value.asString().hash
+			return value.asString().hashCode()
 		}
 		return hashObject(value.object())
 	}
@@ -793,18 +895,86 @@ func resizeMap(vm *VM, m *ObjMap, capacity uint32) {
 
 	// Re-add the existing entries.
 	for i := uint32(0); i < m.capacity; i++ {
-		entry := &m.entries[i]
+		entry := m.entryAt(i)
 		if entry.key.isUndefined() {
 			continue
 		}
 		insertEntry(entries, capacity, entry.key, entry.value)
 	}
 
+	m.dense = nil
 	m.entries = entries
 	m.capacity = capacity
 }
 
+// denseIndex rejects negative zero as well as negative and fractional keys.
+// Wren map keys compare by their bits, so +0 and -0 must stay distinct.
+func denseIndex(key Value) (uint32, bool) {
+	n := key.asNum()
+	i := uint32(n)
+	return i, numVal(float64(i)).bits == key.bits
+}
+
+func (m *ObjMap) entryAt(i uint32) MapEntry {
+	if m.dense == nil {
+		return m.entries[i]
+	}
+	if bits := m.dense[i]; bits != undefinedBits {
+		return MapEntry{numVal(float64(i)), Value{bits: bits}}
+	}
+	return MapEntry{key: undefinedVal}
+}
+
+// Try packing at the second table growth, once there are enough keys to
+// judge density. A failed attempt costs at most one small table scan.
+func (m *ObjMap) tryPack(vm *VM) bool {
+	for _, e := range m.entries {
+		if e.key.isUndefined() {
+			continue
+		}
+		if i, ok := denseIndex(e.key); !ok || i >= m.capacity || e.value.p != nil {
+			return false
+		}
+	}
+	m.growDense(vm, m.capacity)
+	for _, e := range m.entries {
+		if !e.key.isUndefined() {
+			m.dense[uint32(e.key.asNum())] = e.value.bits
+		}
+	}
+	m.entries = nil
+	return true
+}
+
+func (m *ObjMap) growDense(vm *VM, capacity uint32) {
+	vm.bytesAllocated += int(capacity) * sizeValue
+	a := make([]uint64, capacity)
+	n := copy(a, m.dense)
+	for i := n; i < len(a); i++ {
+		a[i] = undefinedBits
+	}
+	m.dense = a
+	m.capacity = capacity
+}
+
+// Keep the load factor at or below 75% without overflowing uint32.
+func mapLimit(capacity uint32) uint32 { return capacity - capacity/4 }
+
+func (m *ObjMap) unpack(vm *VM) {
+	capacity := uint32(minCapacity)
+	for m.count+1 > mapLimit(capacity) {
+		capacity *= 2
+	}
+	resizeMap(vm, m, capacity)
+}
+
 func mapGet(m *ObjMap, key Value) Value {
+	if m.dense != nil {
+		if i, ok := denseIndex(key); ok && i < m.capacity {
+			return Value{bits: m.dense[i]}
+		}
+		return undefinedVal
+	}
 	index, found := findEntry(m.entries, m.capacity, key)
 	if found {
 		return m.entries[index].value
@@ -813,8 +983,22 @@ func mapGet(m *ObjMap, key Value) Value {
 }
 
 func mapSet(vm *VM, m *ObjMap, key, value Value) {
-	// If the map is getting too full, make room first.
-	if m.count+1 > m.capacity*mapLoadPercent/100 {
+	if m.dense != nil || (m.capacity == 2*minCapacity && m.count == mapLimit(m.capacity) && m.tryPack(vm)) {
+		if i, ok := denseIndex(key); ok && value.p == nil {
+			if i >= m.capacity && i/2 < m.capacity && m.count >= m.capacity/2 {
+				m.growDense(vm, 2*m.capacity)
+			}
+			if i < m.capacity {
+				if m.dense[i] == undefinedBits {
+					m.count++
+				}
+				m.dense[i] = value.bits
+				return
+			}
+		}
+		m.unpack(vm)
+	}
+	if m.count+1 > mapLimit(m.capacity) {
 		capacity := m.capacity * growFactor
 		if capacity < minCapacity {
 			capacity = minCapacity
@@ -828,12 +1012,27 @@ func mapSet(vm *VM, m *ObjMap, key, value Value) {
 }
 
 func mapClear(m *ObjMap) {
+	m.dense = nil
 	m.entries = nil
 	m.capacity = 0
 	m.count = 0
 }
 
 func mapRemoveKey(vm *VM, m *ObjMap, key Value) Value {
+	if m.dense != nil {
+		v := mapGet(m, key)
+		if v.isUndefined() {
+			return nullVal
+		}
+		m.dense[uint32(key.asNum())] = undefinedBits
+		m.count--
+		if m.count == 0 {
+			mapClear(m)
+		} else if m.count < m.capacity/8 {
+			m.unpack(vm)
+		}
+		return v
+	}
 	index, found := findEntry(m.entries, m.capacity, key)
 	if !found {
 		return nullVal
@@ -852,7 +1051,7 @@ func mapRemoveKey(vm *VM, m *ObjMap, key Value) Value {
 		// Removed the last item, so free the array.
 		mapClear(m)
 	} else if m.capacity > minCapacity &&
-		m.count < m.capacity/growFactor*mapLoadPercent/100 {
+		m.count < m.capacity/4 {
 		capacity := m.capacity / growFactor
 		if capacity < minCapacity {
 			capacity = minCapacity
@@ -876,6 +1075,15 @@ func newRange(vm *VM, from, to float64, isInclusive bool) Value {
 	return objVal(r)
 }
 
+// Most strings never become keys. Hash on first use, caching the result
+// for repeated lookups and rehashes. A zero hash is safe to recompute.
+func (s *ObjString) hashCode() uint32 {
+	if s.hash == 0 {
+		s.hash = hashString(s.value)
+	}
+	return s.hash
+}
+
 // hashString computes the FNV-1a hash of s. The C implementation reads the
 // bytes as (signed) char, so bytes >= 0x80 are sign-extended before being
 // mixed in; that is replicated here so that map ordering matches.
@@ -890,7 +1098,7 @@ func hashString(s string) uint32 {
 
 func newString(vm *VM, text string) *ObjString {
 	vm.bytesAllocated += sizeString + len(text) + 1
-	s := &ObjString{value: text, hash: hashString(text)}
+	s := &ObjString{value: text}
 	s.classObj = vm.stringClass
 	if vm.stringClass == nil {
 		vm.bootStrings = append(vm.bootStrings, s)
@@ -987,11 +1195,13 @@ func newUpvalue(vm *VM, value *Value, slot int) *ObjUpvalue {
 }
 
 func getClass(vm *VM, value Value) *ObjClass {
+	// Most receivers reaching method dispatch are objects. Numeric
+	// operators have usually been handled inline already.
+	if value.p != nil {
+		return value.header().classObj
+	}
 	if value.isNum() {
 		return vm.numClass
-	}
-	if value.isObj() {
-		return value.header().classObj
 	}
 	switch value.tag() {
 	case tagFalse, tagTrue:
@@ -1030,7 +1240,7 @@ func valuesEqual(a, b Value) bool {
 		return ao.from == bo.from && ao.to == bo.to && ao.isInclusive == bo.isInclusive
 	case objString:
 		ao, bo := a.asString(), b.asString()
-		return ao.hash == bo.hash && ao.value == bo.value
+		return ao.value == bo.value
 	}
 	return false
 }

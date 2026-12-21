@@ -202,7 +202,7 @@ func (vm *VM) blackenList(list *ObjList) {
 	vm.grayValues(list.elements)
 
 	// Keep track of how much memory is still in use.
-	vm.bytesAllocated += sizeList + cap(list.elements)*sizeValue
+	vm.bytesAllocated += sizeList + (cap(list.elements)+cap(list.scalars))*sizeValue
 }
 
 func (vm *VM) blackenMap(m *ObjMap) {
@@ -218,7 +218,7 @@ func (vm *VM) blackenMap(m *ObjMap) {
 	}
 
 	// Keep track of how much memory is still in use.
-	vm.bytesAllocated += sizeMap + int(m.capacity)*sizeEntry
+	vm.bytesAllocated += sizeMap + len(m.entries)*sizeEntry + len(m.dense)*sizeValue
 }
 
 func (vm *VM) blackenModule(module *ObjModule) {

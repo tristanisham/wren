@@ -38,3 +38,9 @@ func BenchmarkScripts(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkNewVM(b *testing.B) {
+	for b.Loop() {
+		NewVM(nil).Free()
+	}
+}

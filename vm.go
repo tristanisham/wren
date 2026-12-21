@@ -257,38 +257,15 @@ func (v *VM) run(ctx context.Context, start func() vm.InterpretResult) error {
 	v.diags, v.rtErr, v.goErrs = nil, nil, nil
 	defer func() { v.running = false }()
 
-	// The first context to be done interrupts the code; its Err is the
-	// result. stopErr is only read after every watcher has finished.
-	var (
-		mu      sync.Mutex
-		stopErr error
-	)
-	watch := func(c context.Context) (stop func()) {
-		done := make(chan struct{})
-		stopWatching := context.AfterFunc(c, func() {
-			defer close(done)
-			mu.Lock()
-			defer mu.Unlock()
-			if stopErr == nil {
-				stopErr = c.Err()
-				v.vm.Interrupt(stopErr.Error())
-			}
-		})
-		return func() {
-			if !stopWatching() {
-				<-done // the interrupt was requested; wait until it is recorded
-			}
-		}
+	// A background context can never interrupt a run. Keep the mutex,
+	// channels and callbacks off the normal embedding path.
+	var result vm.InterpretResult
+	var stopErr error
+	if v.ctx.Done() == nil && ctx.Done() == nil {
+		result = start()
+	} else {
+		result, stopErr = v.runInterruptible(ctx, start)
 	}
-	stops := []func(){watch(v.ctx)}
-	if ctx != v.ctx {
-		stops = append(stops, watch(ctx))
-	}
-	result := start()
-	for _, stop := range stops {
-		stop()
-	}
-	v.vm.ClearInterrupt()
 	fired := stopErr != nil
 
 	switch result {
@@ -317,6 +294,47 @@ func (v *VM) run(ctx context.Context, start func() vm.InterpretResult) error {
 		e.causes = append(e.causes, &CompileError{Diagnostics: v.diags})
 	}
 	return e
+}
+
+func (v *VM) runInterruptible(ctx context.Context, start func() vm.InterpretResult) (vm.InterpretResult, error) {
+	// The first context to be done interrupts the code; its Err is the
+	// result. stopErr is only read after every watcher has finished.
+	var (
+		mu      sync.Mutex
+		stopErr error
+	)
+	watch := func(c context.Context) (stop func()) {
+		done := make(chan struct{})
+		stopWatching := context.AfterFunc(c, func() {
+			defer close(done)
+			mu.Lock()
+			defer mu.Unlock()
+			if stopErr == nil {
+				stopErr = c.Err()
+				v.vm.Interrupt(stopErr.Error())
+			}
+		})
+		return func() {
+			if !stopWatching() {
+				<-done // the interrupt was requested; wait until it is recorded
+			}
+		}
+	}
+	var stops [2]func()
+	if v.ctx.Done() != nil {
+		stops[0] = watch(v.ctx)
+	}
+	if ctx.Done() != nil && ctx.Done() != v.ctx.Done() {
+		stops[1] = watch(ctx)
+	}
+	result := start()
+	for _, stop := range stops {
+		if stop != nil {
+			stop()
+		}
+	}
+	v.vm.ClearInterrupt()
+	return result, stopErr
 }
 
 func (v *VM) onError(_ *vm.VM, typ vm.ErrorType, module string, line int, message string) {

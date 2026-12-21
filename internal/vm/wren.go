@@ -534,7 +534,7 @@ func (vm *VM) SetSlotBytes(slot int, bytes []byte) {
 }
 
 // SetSlotDouble stores the numeric value in slot.
-func (vm *VM) SetSlotDouble(slot int, value float64) { *vm.slot(slot) = numVal(value) }
+func (vm *VM) SetSlotDouble(slot int, value float64) { *vm.slot(slot) = hostNumber(value) }
 
 // SetSlotNewForeign creates a new instance of the foreign class stored in
 // classSlot with size bytes of raw storage and places the resulting object
@@ -591,29 +591,29 @@ func (vm *VM) SetSlotHandle(slot int, handle *Handle) {
 
 // GetListCount returns the number of elements in the list stored in slot.
 func (vm *VM) GetListCount(slot int) int {
-	return len(vm.slot(slot).asList().elements)
+	return vm.slot(slot).asList().count()
 }
 
 // GetListElement reads element index from the list in listSlot and stores
 // it in elementSlot.
 func (vm *VM) GetListElement(listSlot, index, elementSlot int) {
-	elements := vm.slot(listSlot).asList().elements
-	usedIndex := validateIndexRaw(len(elements), int64(index))
+	list := vm.slot(listSlot).asList()
+	usedIndex := validateIndexRaw(list.count(), int64(index))
 	if usedIndex == -1 {
 		panic("Index out of bounds.")
 	}
-	*vm.slot(elementSlot) = elements[usedIndex]
+	*vm.slot(elementSlot) = list.at(usedIndex)
 }
 
 // SetListElement sets the value stored at index in the list at listSlot,
 // to the value from elementSlot.
 func (vm *VM) SetListElement(listSlot, index, elementSlot int) {
 	list := vm.slot(listSlot).asList()
-	usedIndex := validateIndexRaw(len(list.elements), int64(index))
+	usedIndex := validateIndexRaw(list.count(), int64(index))
 	if usedIndex == -1 {
 		panic("Index out of bounds.")
 	}
-	list.elements[usedIndex] = *vm.slot(elementSlot)
+	list.set(vm, usedIndex, *vm.slot(elementSlot))
 }
 
 // InsertInList takes the value stored at elementSlot and inserts it into the
@@ -631,9 +631,9 @@ func (vm *VM) InsertInList(listSlot, index, elementSlot int) {
 	// Negative indices count from the end.
 	// We don't use validateIndex() here because insert allows 1 past the end.
 	if index < 0 {
-		index = len(list.elements) + 1 + index
+		index = list.count() + 1 + index
 	}
-	if index > len(list.elements) {
+	if index > list.count() {
 		panic("Index out of bounds.")
 	}
 

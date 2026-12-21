@@ -492,13 +492,14 @@ func primListAddCore(vm *VM, args []Value) bool {
 }
 
 func primListClear(vm *VM, args []Value) bool {
-	args[0].asList().elements = nil
+	list := args[0].asList()
+	list.elements, list.scalars = nil, nil
 	args[0] = nullVal
 	return true
 }
 
 func primListCount(vm *VM, args []Value) bool {
-	args[0] = numVal(float64(len(args[0].asList().elements)))
+	args[0] = numVal(float64(args[0].asList().count()))
 	return true
 }
 
@@ -506,7 +507,7 @@ func primListInsert(vm *VM, args []Value) bool {
 	list := args[0].asList()
 
 	// count + 1 here so you can "insert" at the very end.
-	index := validateIndex(vm, args[1], uint32(len(list.elements)+1), "Index")
+	index := validateIndex(vm, args[1], uint32(list.count()+1), "Index")
 	if index == -1 {
 		return false
 	}
@@ -521,7 +522,7 @@ func primListIterate(vm *VM, args []Value) bool {
 
 	// If we're starting the iteration, return the first index.
 	if args[1].isNull() {
-		if len(list.elements) == 0 {
+		if list.count() == 0 {
 			args[0] = falseVal
 			return true
 		}
@@ -535,7 +536,7 @@ func primListIterate(vm *VM, args []Value) bool {
 
 	// Stop if we're out of bounds.
 	index := args[1].asNum()
-	if index < 0 || index >= float64(len(list.elements)-1) {
+	if index < 0 || index >= float64(list.count()-1) {
 		args[0] = falseVal
 		return true
 	}
@@ -547,18 +548,18 @@ func primListIterate(vm *VM, args []Value) bool {
 
 func primListIteratorValue(vm *VM, args []Value) bool {
 	list := args[0].asList()
-	index := validateIndex(vm, args[1], uint32(len(list.elements)), "Iterator")
+	index := validateIndex(vm, args[1], uint32(list.count()), "Iterator")
 	if index == -1 {
 		return false
 	}
 
-	args[0] = list.elements[index]
+	args[0] = list.at(index)
 	return true
 }
 
 func primListRemoveAt(vm *VM, args []Value) bool {
 	list := args[0].asList()
-	index := validateIndex(vm, args[1], uint32(len(list.elements)), "Index")
+	index := validateIndex(vm, args[1], uint32(list.count()), "Index")
 	if index == -1 {
 		return false
 	}
@@ -586,16 +587,20 @@ func primListIndexOf(vm *VM, args []Value) bool {
 
 func primListSwap(vm *VM, args []Value) bool {
 	list := args[0].asList()
-	indexA := validateIndex(vm, args[1], uint32(len(list.elements)), "Index 0")
+	indexA := validateIndex(vm, args[1], uint32(list.count()), "Index 0")
 	if indexA == -1 {
 		return false
 	}
-	indexB := validateIndex(vm, args[2], uint32(len(list.elements)), "Index 1")
+	indexB := validateIndex(vm, args[2], uint32(list.count()), "Index 1")
 	if indexB == -1 {
 		return false
 	}
 
-	list.elements[indexA], list.elements[indexB] = list.elements[indexB], list.elements[indexA]
+	if a := list.scalars; a != nil {
+		a[indexA], a[indexB] = a[indexB], a[indexA]
+	} else {
+		list.elements[indexA], list.elements[indexB] = list.elements[indexB], list.elements[indexA]
+	}
 
 	args[0] = nullVal
 	return true
@@ -605,12 +610,12 @@ func primListSubscript(vm *VM, args []Value) bool {
 	list := args[0].asList()
 
 	if args[1].isNum() {
-		index := validateIndex(vm, args[1], uint32(len(list.elements)), "Subscript")
+		index := validateIndex(vm, args[1], uint32(list.count()), "Subscript")
 		if index == -1 {
 			return false
 		}
 
-		args[0] = list.elements[index]
+		args[0] = list.at(index)
 		return true
 	}
 
@@ -619,7 +624,7 @@ func primListSubscript(vm *VM, args []Value) bool {
 	}
 
 	var step int
-	count := uint32(len(list.elements))
+	count := uint32(list.count())
 	start := calculateRange(vm, args[1].asRange(), &count, &step)
 	if start == -1 {
 		return false
@@ -627,7 +632,7 @@ func primListSubscript(vm *VM, args []Value) bool {
 
 	result := newList(vm, int(count))
 	for i := 0; i < int(count); i++ {
-		result.elements[i] = list.elements[start+i*step]
+		result.elements[i] = list.at(start + i*step)
 	}
 
 	args[0] = objVal(result)
@@ -636,12 +641,12 @@ func primListSubscript(vm *VM, args []Value) bool {
 
 func primListSubscriptSetter(vm *VM, args []Value) bool {
 	list := args[0].asList()
-	index := validateIndex(vm, args[1], uint32(len(list.elements)), "Subscript")
+	index := validateIndex(vm, args[1], uint32(list.count()), "Subscript")
 	if index == -1 {
 		return false
 	}
 
-	list.elements[index] = args[2]
+	list.set(vm, index, args[2])
 	args[0] = args[2]
 	return true
 }
@@ -746,7 +751,7 @@ func primMapIterate(vm *VM, args []Value) bool {
 
 	// Find a used entry, if any.
 	for ; index < m.capacity; index++ {
-		if !m.entries[index].key.isUndefined() {
+		if !m.entryAt(index).key.isUndefined() {
 			args[0] = numVal(float64(index))
 			return true
 		}
@@ -773,7 +778,7 @@ func primMapKeyIteratorValue(vm *VM, args []Value) bool {
 		return false
 	}
 
-	entry := &m.entries[index]
+	entry := m.entryAt(uint32(index))
 	if entry.key.isUndefined() {
 		return vm.setError("Invalid map iterator.")
 	}
@@ -789,7 +794,7 @@ func primMapValueIteratorValue(vm *VM, args []Value) bool {
 		return false
 	}
 
-	entry := &m.entries[index]
+	entry := m.entryAt(uint32(index))
 	if entry.key.isUndefined() {
 		return vm.setError("Invalid map iterator.")
 	}
@@ -1825,6 +1830,7 @@ const (
 )
 
 func (vm *VM) initNumOps() {
+	vm.notSymbol = vm.methodNames.find("!")
 	ops := map[string]uint8{
 		"+(_)": numOpAdd, "-(_)": numOpSub, "*(_)": numOpMul, "/(_)": numOpDiv,
 		"<(_)": numOpLt, ">(_)": numOpGt, "<=(_)": numOpLe, ">=(_)": numOpGe,

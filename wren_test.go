@@ -564,3 +564,60 @@ func TestNewWithContextNil(t *testing.T) {
 	//lint:ignore SA1012 testing the nil check
 	wren.NewWithContext(nil) //nolint:staticcheck
 }
+
+func TestPackedCollections(t *testing.T) {
+	v, out := newVM(t)
+	err := v.Interpret("main", `
+var items = [0, 1, 2, 3]
+items.swap(0, 3)
+System.print(items[-1..0])
+var table = {}
+for (i in 0...100) table[i] = i * 2
+table.remove(45)
+var sum = 0
+for (entry in table) sum = sum + entry.key + entry.value
+System.print(sum)
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "[0, 2, 1, 3]\n14715\n" {
+		t.Fatal(got)
+	}
+	s := v.Slots()
+	s.Ensure(3)
+	if err := s.Variable("main", "items", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Variable("main", "table", 1); err != nil {
+		t.Fatal(err)
+	}
+	if m := s.Go(1).(map[any]any); len(m) != 99 || m[float64(99)] != float64(198) {
+		t.Fatal(m)
+	}
+	s.SetString(2, "expanded")
+	s.SetListElement(0, -1, 2)
+	s.SetFloat64(2, 45)
+	s.SetMapValue(1, 2, 0)
+	if got := s.Go(1).(map[any]any)[float64(45)]; !reflect.DeepEqual(got, []any{3.0, 1.0, 2.0, "expanded"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestStringAddChain(t *testing.T) {
+	v, out := newVM(t)
+	err := v.Interpret("main", `
+class Names {
+  static join(a, b) { a + ":" + b + "!" + a + b + a + b + a + b }
+}
+System.print(Names.join("a", "b"))
+System.print("a" + "b" + "cd".count.toString)
+System.print(Fiber.new { Names.join("a", 1) }.try())
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "a:b!ababab\nab2\nRight operand must be a string.\n" {
+		t.Fatal(got)
+	}
+}

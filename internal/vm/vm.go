@@ -2,6 +2,7 @@ package vm
 
 import (
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -60,7 +61,8 @@ type VM struct {
 	// numOps maps a method symbol to the numOp the interpreter computes
 	// inline when the receiver and the argument are both numbers (0 for
 	// every other symbol). Set once by initializeCore.
-	numOps []uint8
+	numOps    []uint8
+	notSymbol int
 
 	// interrupt is set by Interrupt (from any goroutine) to the message of
 	// the runtime error to raise.
@@ -617,6 +619,9 @@ func (vm *VM) callFunction(fiber *ObjFiber, closure *ObjClosure, numArgs int) {
 		vm.bytesAllocated += (max - len(fiber.frames)) * sizeFrame
 		frames := make([]CallFrame, max)
 		copy(frames, fiber.frames)
+		if len(fiber.frames) == initialCallFrames {
+			clear(fiber.frames)
+		}
 		fiber.frames = frames
 	}
 
@@ -691,6 +696,10 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				instruction = next
 				goto doCall
 			}
+			if next == opConstant {
+				ip++
+				goto loadConstant
+			}
 			if next == opReturn {
 				ip++
 				goto doReturn
@@ -707,9 +716,20 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			instance := slotAt(stack, stackStart).asInstance()
 			*slotAt(stack, sp) = instance.fields[field]
 			sp++
-			if Code(codeAt(code, ip)) == opReturn {
+			switch Code(codeAt(code, ip)) {
+			case opReturn:
 				ip++
 				goto doReturn
+			case opConstant:
+				ip++
+				goto loadConstant
+			case opCall0:
+				ip++
+				instruction = opCall0
+				goto doCall
+			case opCall1:
+				ip++
+				goto doCall1
 			}
 
 		case opPop:
@@ -745,13 +765,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 			}
 
 		case opConstant:
-			*slotAt(stack, sp) = fn.constants[int(codeAt(code, ip))<<8|int(codeAt(code, ip+1))]
-			ip += 2
-			sp++
-			if Code(codeAt(code, ip)) == opCall1 {
-				ip++
-				goto doCall1
-			}
+			goto loadConstant
 
 		case opCall1:
 			goto doCall1
@@ -879,7 +893,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				list := seq.asList()
 				var next int
 				if iter.isNull() {
-					if len(list.elements) == 0 {
+					if list.count() == 0 {
 						goto forIterExit
 					}
 					next = 0
@@ -890,13 +904,13 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 						ip = end
 						continue
 					}
-					if index < 0 || index >= float64(len(list.elements)-1) {
+					if index < 0 || index >= float64(list.count()-1) {
 						goto forIterExit
 					}
 					next = int(index) + 1
 				}
 				*iterSlot = numVal(float64(next))
-				*slotAt(stack, sp) = list.elements[next]
+				*slotAt(stack, sp) = list.at(next)
 				sp++
 				ip = end + int(codeAt(code, ip+2))
 				continue
@@ -1106,6 +1120,20 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 		}
 		continue
 
+	loadConstant:
+		*slotAt(stack, sp) = fn.constants[int(codeAt(code, ip))<<8|int(codeAt(code, ip+1))]
+		ip += 2
+		sp++
+		switch Code(codeAt(code, ip)) {
+		case opCall1:
+			ip++
+			goto doCall1
+		case opConstant:
+			ip++
+			goto loadConstant
+		}
+		continue
+
 	doCall:
 		// A call instruction other than CALL_1; instruction holds it.
 		// Add one for the implicit receiver argument.
@@ -1116,6 +1144,11 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 		// The receiver is the first argument.
 		argStart = sp - numArgs
 		classObj = getClass(vm, *slotAt(stack, argStart))
+		if classObj == vm.boolClass && symbol == vm.notSymbol {
+			v := slotAt(stack, argStart)
+			*v = boolVal(v.isFalse())
+			continue
+		}
 		goto completeCall
 
 	doCall1:
@@ -1164,11 +1197,25 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 					}
 					sp--
 					*slotAt(stack, sp-1) = numVal(r)
+					switch Code(codeAt(code, ip)) {
+					case opReturn:
+						ip++
+						goto doReturn
+					case opCall1:
+						ip++
+						goto doCall1
+					}
 					continue
 				}
 				if a.isString() {
 					// String inherits Object's == and !=.
 					switch op {
+					case numOpAdd:
+						if b.isString() {
+							sp--
+							*slotAt(stack, sp-1), ip = vm.concatStrings(a.asGoString(), b.asGoString(), symbol, fn, ip, stack[stackStart:])
+							continue
+						}
 					case numOpEq:
 						cond = valuesEqual(a, b)
 						goto compared
@@ -1289,24 +1336,30 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				fn = frame.closure.fn
 				code = fn.code
 
-				// What the caller most often does with the result.
-				next := Code(codeAt(code, ip))
-				if next >= opCall0 && next <= opCall16 {
-					ip++
-					if next == opCall1 {
-						goto doCall1
-					}
-					instruction = next
-					goto doCall
+				goto afterCall
+			}
+		}
+		continue
+
+	afterCall:
+		{
+			// What the caller most often does with the result.
+			next := Code(codeAt(code, ip))
+			if next >= opCall0 && next <= opCall16 {
+				ip++
+				if next == opCall1 {
+					goto doCall1
 				}
-				switch next {
-				case opPop:
-					ip++
-					sp--
-				case opReturn:
-					ip++
-					goto doReturn
-				}
+				instruction = next
+				goto doCall
+			}
+			switch next {
+			case opPop:
+				ip++
+				sp--
+			case opReturn:
+				ip++
+				goto doReturn
 			}
 		}
 		continue
@@ -1375,6 +1428,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				// The receiver of a method that uses fields is an instance.
 				*slotAt(stack, argStart) = slotAt(stack, argStart).asInstance().fields[method.field]
 				sp = argStart + 1
+				goto afterCall
 
 			case methodSetter:
 				value := *slotAt(stack, argStart+1)
@@ -1583,4 +1637,39 @@ func defineVariable(vm *VM, module *ObjModule, name string, value Value, line *i
 
 func isLocalName(name string) bool {
 	return len(name) > 0 && name[0] >= 'a' && name[0] <= 'z'
+}
+
+// concatStrings folds a chain like prefix + " " + name into one allocation
+// for the text. Only consume side-effect-free loads followed by String.+.
+// Leave any other operand to normal dispatch, including type errors.
+func (vm *VM) concatStrings(a, b string, symbol int, fn *ObjFn, ip int, locals []Value) (Value, int) {
+	var parts [8]string
+	parts[0], parts[1] = a, b
+	n := 2
+	code := fn.code
+	for n < len(parts) {
+		next := Code(code[ip])
+		var arg Value
+		call := ip + 1
+		switch {
+		case next == opConstant:
+			arg = fn.constants[int(code[ip+1])<<8|int(code[ip+2])]
+			call += 2
+		case next >= opLoadLocal0 && next <= opLoadLocal8:
+			arg = locals[next-opLoadLocal0]
+		default:
+			goto done
+		}
+		if !arg.isString() || Code(code[call]) != opCall1 || int(code[call+1])<<8|int(code[call+2]) != symbol {
+			break
+		}
+		parts[n] = arg.asGoString()
+		n++
+		ip = call + 3
+	}
+done:
+	if n == 2 {
+		return newStringVal(vm, a+b), ip
+	}
+	return newStringVal(vm, strings.Join(parts[:n], "")), ip
 }
