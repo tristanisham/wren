@@ -67,7 +67,7 @@ type VM struct {
 
 	// Mark epoch for the current collection.
 	markEpoch uint32
-	gray      []Object
+	gray      []Value
 
 	// Strings allocated before the String class existed. Their class is
 	// patched once core is initialized.

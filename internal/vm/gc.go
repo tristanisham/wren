@@ -1,5 +1,7 @@
 package vm
 
+import "unsafe"
+
 // Port of the garbage-collection parts of wren_vm.c and wren_value.c.
 //
 // Memory itself is managed by the Go runtime. What remains of Wren's
@@ -8,84 +10,89 @@ package vm
 // finalizer is finalized when a collection finds it unreachable, exactly
 // like the C implementation frees (and finalizes) it.
 
-// grayObj marks obj as reachable so that it is not finalized in the
-// current collection. If it was already marked, does nothing.
-func (vm *VM) grayObj(obj Object) {
-	if obj == nil {
-		return
-	}
-	h := obj.header()
+// The gray stack holds object Values (pointer and type tag), so that marking
+// needs no interface conversions or dynamic calls.
 
+// grayPtr marks the object at p, of type t, as reachable and pushes it on
+// the gray stack, unless it was already marked in this collection. p must
+// not be nil.
+func (vm *VM) grayPtr(p unsafe.Pointer, t ObjType) {
+	h := (*Obj)(p)
 	// Stop if the object is already darkened so we don't get stuck in a
 	// cycle.
 	if h.mark == vm.markEpoch {
 		return
 	}
-
-	// It's been reached.
 	h.mark = vm.markEpoch
-
-	// Add it to the gray list so it can be recursively explored for more
-	// marks later.
-	vm.gray = append(vm.gray, obj)
+	vm.gray = append(vm.gray, Value{p: p, bits: objBits | uint64(t)})
 }
 
 // grayValue marks value as reachable. If it is not an object, does nothing.
 func (vm *VM) grayValue(value Value) {
-	if !value.isObj() {
-		return
+	if value.isObj() {
+		vm.grayPtr(value.p, value.objKind())
 	}
-	vm.grayObj(value.object())
 }
 
 func (vm *VM) grayValues(values []Value) {
+	epoch := vm.markEpoch
 	for _, v := range values {
-		vm.grayValue(v)
+		if !v.isObj() {
+			continue
+		}
+		if h := v.header(); h.mark != epoch {
+			h.mark = epoch
+			vm.gray = append(vm.gray, v)
+		}
 	}
 }
 
-// grayClass, grayString, ... gray a possibly nil concrete pointer. A nil
-// pointer stored in an interface is not a nil interface, so these guard
-// against that before calling grayObj.
+// grayClass, grayString, ... gray a possibly nil concrete pointer.
 func (vm *VM) grayClass(c *ObjClass) {
 	if c != nil {
-		vm.grayObj(c)
+		vm.grayPtr(unsafe.Pointer(c), objClass)
 	}
 }
 
 func (vm *VM) grayString(s *ObjString) {
 	if s != nil {
-		vm.grayObj(s)
+		vm.grayPtr(unsafe.Pointer(s), objString)
 	}
 }
 
 func (vm *VM) grayClosure(c *ObjClosure) {
 	if c != nil {
-		vm.grayObj(c)
+		vm.grayPtr(unsafe.Pointer(c), objClosure)
+	}
+}
+
+func (vm *VM) grayFn(fn *ObjFn) {
+	if fn != nil {
+		vm.grayPtr(unsafe.Pointer(fn), objFn)
 	}
 }
 
 func (vm *VM) grayFiber(f *ObjFiber) {
 	if f != nil {
-		vm.grayObj(f)
+		vm.grayPtr(unsafe.Pointer(f), objFiber)
 	}
 }
 
 func (vm *VM) grayModule(m *ObjModule) {
 	if m != nil {
-		vm.grayObj(m)
+		vm.grayPtr(unsafe.Pointer(m), objModule)
 	}
 }
 
 func (vm *VM) grayUpvalue(u *ObjUpvalue) {
 	if u != nil {
-		vm.grayObj(u)
+		vm.grayPtr(unsafe.Pointer(u), objUpvalue)
 	}
 }
 
 func (vm *VM) grayMap(m *ObjMap) {
 	if m != nil {
-		vm.grayObj(m)
+		vm.grayPtr(unsafe.Pointer(m), objMap)
 	}
 }
 
@@ -124,7 +131,7 @@ func (vm *VM) blackenClass(classObj *ObjClass) {
 
 func (vm *VM) blackenClosure(closure *ObjClosure) {
 	// Mark the function.
-	vm.grayObj(closure.fn)
+	vm.grayFn(closure.fn)
 
 	// Mark the upvalues.
 	for _, u := range closure.upvalues {
@@ -243,32 +250,32 @@ func (vm *VM) blackenUpvalue(upvalue *ObjUpvalue) {
 	vm.bytesAllocated += sizeUpvalue
 }
 
-func (vm *VM) blackenObject(obj Object) {
-	switch o := obj.(type) {
-	case *ObjClass:
-		vm.blackenClass(o)
-	case *ObjClosure:
-		vm.blackenClosure(o)
-	case *ObjFiber:
-		vm.blackenFiber(o)
-	case *ObjFn:
-		vm.blackenFn(o)
-	case *ObjForeign:
-		vm.blackenForeign(o)
-	case *ObjInstance:
-		vm.blackenInstance(o)
-	case *ObjList:
-		vm.blackenList(o)
-	case *ObjMap:
-		vm.blackenMap(o)
-	case *ObjModule:
-		vm.blackenModule(o)
-	case *ObjRange:
-		vm.blackenRange(o)
-	case *ObjString:
-		vm.blackenString(o)
-	case *ObjUpvalue:
-		vm.blackenUpvalue(o)
+func (vm *VM) blackenObject(v Value) {
+	switch v.objKind() {
+	case objClass:
+		vm.blackenClass((*ObjClass)(v.p))
+	case objClosure:
+		vm.blackenClosure((*ObjClosure)(v.p))
+	case objFiber:
+		vm.blackenFiber((*ObjFiber)(v.p))
+	case objFn:
+		vm.blackenFn((*ObjFn)(v.p))
+	case objForeign:
+		vm.blackenForeign((*ObjForeign)(v.p))
+	case objInstance:
+		vm.blackenInstance((*ObjInstance)(v.p))
+	case objList:
+		vm.blackenList((*ObjList)(v.p))
+	case objMap:
+		vm.blackenMap((*ObjMap)(v.p))
+	case objModule:
+		vm.blackenModule((*ObjModule)(v.p))
+	case objRange:
+		vm.blackenRange((*ObjRange)(v.p))
+	case objString:
+		vm.blackenString((*ObjString)(v.p))
+	case objUpvalue:
+		vm.blackenUpvalue((*ObjUpvalue)(v.p))
 	}
 }
 
@@ -276,11 +283,11 @@ func (vm *VM) blackenObjects() {
 	for len(vm.gray) > 0 {
 		// Pop an item from the gray stack.
 		n := len(vm.gray) - 1
-		obj := vm.gray[n]
-		vm.gray[n] = nil
+		v := vm.gray[n]
+		vm.gray[n] = Value{}
 		vm.gray = vm.gray[:n]
 
-		vm.blackenObject(obj)
+		vm.blackenObject(v)
 	}
 }
 
