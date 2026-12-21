@@ -68,6 +68,13 @@ var referenceTests = []struct {
 		stderr: "A does not implement 'x(_)'.\n[./test line 55] in (script)\n",
 		result: ResultRuntimeError,
 	},
+	{
+		name:   "constructors",
+		source: constructorSource,
+		stdout: "[1, 2]\n501\n136\nbad ctor\nmeta in ctor\n3\ntrue\ntrue\n",
+		stderr: "Null does not implement 'boom'.\n[./test line 55] in init new(_)\n[./test line 57] in \n[./test line 56] in init new(_)\n[./test line 57] in \n[./test line 56] in init new(_)\n[./test line 57] in \n[./test line 56] in init new(_)\n[./test line 57] in \n[./test line 60] in new(_) block argument\n",
+		result: ResultRuntimeError,
+	},
 }
 
 func TestReferenceOutput(t *testing.T) {
@@ -244,4 +251,69 @@ class C {
 }
 System.print(C.new().v)
 System.print(a.x(1))
+`
+
+// constructorSource exercises constructors, which the interpreter runs
+// without a call frame for the constructor stub (methodConstructor), and the
+// stack traces that must still show that stub.
+const constructorSource = `import "meta" for Meta
+class A {
+  construct new(x) { _x = x }
+  x { _x }
+}
+class B is A {
+  construct new(x, y) {
+    super(x)
+    _y = y
+  }
+  y { _y }
+}
+var b = B.new(1, 2)
+System.print([b.x, b.y])
+class Deep {
+  construct new(n) {
+    _n = n
+    if (n > 0) _child = Deep.new(n - 1)
+    if (n == 0) _child = null
+  }
+  count { _child == null ? 1 : 1 + _child.count }
+}
+System.print(Deep.new(500).count)
+class Many {
+  construct new(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) {
+    _s = a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p
+  }
+  s { _s }
+}
+System.print(Many.new(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16).s)
+class Bad {
+  construct new() { Fiber.abort("bad ctor") }
+}
+var f = Fiber.new { Bad.new() }
+System.print(f.try())
+class M {
+  construct new() {
+    Meta.eval("System.print(\"meta in ctor\")")
+    _v = Meta.compileExpression("1 + 2").call()
+  }
+  v { _v }
+}
+System.print(M.new().v)
+class E {
+  construct new() { this }
+  construct other(x) {
+    return
+  }
+  static make() { new() }
+}
+System.print(E.new() is E)
+System.print(E.other(1) is E)
+class Thrower {
+  construct new(n) {
+    if (n == 0) null.boom
+    Thrower.new(n - 1)
+  }
+}
+// A new fiber has room for 4 call frames: these calls grow it.
+Fiber.new { Thrower.new(3) }.call()
 `

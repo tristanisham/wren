@@ -194,6 +194,10 @@ func (vm *VM) bindMethodValue(methodType Code, symbol int, module *ObjModule, cl
 			Code(code[1]) == opStoreFieldThis && Code(code[3]) == opReturn:
 			method.typ = methodSetter
 			method.field = code[2]
+		case len(code) >= 5 && Code(code[0]) == opConstruct &&
+			Code(code[1]) >= opCall0 && Code(code[1]) <= opCall16 &&
+			Code(code[4]) == opReturn:
+			method.typ = methodConstructor
 		}
 	}
 
@@ -1378,6 +1382,47 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				*slotAt(stack, argStart) = value
 				sp = argStart + 1
 
+			case methodConstructor:
+				// What the stub would do, without its call frame: replace
+				// the class with a new instance and call the initializer.
+				{
+					stub := method.closure
+					classObj = slotAt(stack, argStart).asClass()
+					initSymbol := int(stub.fn.code[2])<<8 | int(stub.fn.code[3])
+					if initSymbol >= len(classObj.methods) ||
+						classObj.methods[initSymbol].typ != methodBlock {
+						// Not expected; run the stub as an ordinary method.
+						goto constructorStub
+					}
+					if vm.interrupt.Load() != nil && vm.interrupted(fiber) {
+						goto runtimeErr
+					}
+					closure := classObj.methods[initSymbol].closure
+					fiber.stackTop = sp
+					*slotAt(stack, argStart) = newInstance(vm, classObj)
+					frame.ip = ip
+					fn = closure.fn
+					if fiber.numFrames == len(fiber.frames) || sp+fn.maxSlots > len(stack) {
+						vm.callFunction(fiber, closure, numArgs)
+						fiber.frames[fiber.numFrames-1].stub = stub
+						frame, stackStart, ip, fn, code = frameState(fiber)
+						stack, sp = fiber.stack, fiber.stackTop
+						continue
+					}
+					frame = &fiber.frames[fiber.numFrames]
+					fiber.numFrames++
+					stackStart = argStart
+					frame.stackStart = stackStart
+					frame.closure = closure
+					frame.ip = 0
+					frame.stub = stub
+					ip = 0
+					code = fn.code
+					break
+				}
+			constructorStub:
+				fallthrough
+
 			case methodBlock:
 				if vm.interrupt.Load() != nil && vm.interrupted(fiber) {
 					goto runtimeErr
@@ -1400,6 +1445,7 @@ func (vm *VM) runInterpreter(fiber *ObjFiber) InterpretResult {
 				frame.stackStart = stackStart
 				frame.closure = closure
 				frame.ip = 0
+				frame.stub = nil
 				ip = 0
 				code = fn.code
 

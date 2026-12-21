@@ -277,6 +277,11 @@ type CallFrame struct {
 	ip         int
 	closure    *ObjClosure
 	stackStart int
+
+	// stub is the constructor stub this frame's initializer was called
+	// from when the interpreter ran the stub without a frame of its own
+	// (see methodConstructor), so that stack traces can still show it.
+	stub *ObjClosure
 }
 
 // FiberState tracks how a fiber was invoked.
@@ -319,6 +324,12 @@ const (
 	// that code does without a call frame. closure is still set.
 	methodGetter
 	methodSetter
+
+	// methodConstructor is the static method a constructor compiles to:
+	// CONSTRUCT; CALL_n initializer; RETURN. The interpreter allocates the
+	// instance and calls the initializer directly, recording the stub in
+	// the initializer's call frame.
+	methodConstructor
 )
 
 // Method is an entry in a class's method table.
@@ -538,6 +549,7 @@ func appendCallFrame(fiber *ObjFiber, closure *ObjClosure, stackStart int) {
 	frame.stackStart = stackStart
 	frame.closure = closure
 	frame.ip = 0
+	frame.stub = nil
 }
 
 func (vm *VM) ensureStack(fiber *ObjFiber, needed int) {

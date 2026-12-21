@@ -146,6 +146,7 @@ func (vm *VM) blackenFiber(fiber *ObjFiber) {
 	// Stack functions.
 	for i := 0; i < fiber.numFrames; i++ {
 		vm.grayClosure(fiber.frames[i].closure)
+		vm.grayClosure(fiber.frames[i].stub)
 	}
 
 	// Stack variables.
