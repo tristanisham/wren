@@ -317,3 +317,27 @@ class Thrower {
 // A new fiber has room for 4 call frames: these calls grow it.
 Fiber.new { Thrower.new(3) }.call()
 `
+
+// An unterminated raw string at the very end of the source. The C lexer then
+// reads past the end of its buffer, so what it prints after the first error
+// depends on whatever memory follows; this only checks that the error is
+// reported (the Go lexer used to panic on the first two).
+func TestUnterminatedRawStringAtEnd(t *testing.T) {
+	for _, source := range []string{"\"\"\"\n", "x\n\"\"\"\n", "\"\"\"", "\"\"\"  \n  \n"} {
+		var stderr strings.Builder
+		var config Configuration
+		InitConfiguration(&config)
+		config.ErrorFn = func(_ *VM, _ ErrorType, _ string, _ int, message string) {
+			stderr.WriteString(message + "\n")
+		}
+		vm := NewVM(&config)
+		result := vm.Interpret("main", source)
+		vm.Free()
+		if result != ResultCompileError {
+			t.Errorf("%q: result = %v, want ResultCompileError", source, result)
+		}
+		if !strings.HasPrefix(stderr.String(), "Error: Unterminated raw string.\n") {
+			t.Errorf("%q: errors = %q", source, stderr.String())
+		}
+	}
+}
