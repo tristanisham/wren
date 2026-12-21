@@ -880,7 +880,13 @@ func (p *parser) readRawString() {
 		count -= offset
 	}
 
-	p.next.value = newStringVal(p.vm, string(str[offset:offset+count]))
+	// When count is 0, offset can be past the end of str (an unterminated
+	// raw string holding only a newline); C reads nothing from there.
+	text := ""
+	if count > 0 {
+		text = string(str[offset : offset+count])
+	}
+	p.next.value = newStringVal(p.vm, text)
 
 	p.makeToken(tokenString)
 }
