@@ -197,9 +197,9 @@ type Configuration struct {
 type InterpretResult int
 
 const (
-	ResultSuccess InterpretResult = iota
-	ResultCompileError
-	ResultRuntimeError
+	ResultSuccess      InterpretResult = iota // the code ran to completion
+	ResultCompileError                        // the source did not compile
+	ResultRuntimeError                        // a runtime error aborted the fiber
 )
 
 // Type is the type of an object stored in a slot.
@@ -209,13 +209,13 @@ const (
 type Type int
 
 const (
-	TypeBool Type = iota
-	TypeNum
-	TypeForeign
-	TypeList
-	TypeMap
-	TypeNull
-	TypeString
+	TypeBool    Type = iota // a Bool
+	TypeNum                 // a Num
+	TypeForeign             // an instance of a foreign class
+	TypeList                // a List
+	TypeMap                 // a Map
+	TypeNull                // null
+	TypeString              // a String
 
 	// TypeUnknown is for an object of a type that isn't accessible by the
 	// API.
