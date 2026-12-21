@@ -21,6 +21,7 @@ type Diagnostic struct {
 	Message string // for example "Error at 'x': Expected expression."
 }
 
+// String formats d as "module:line: message".
 func (d Diagnostic) String() string {
 	return fmt.Sprintf("%s:%d: %s", d.Module, d.Line, d.Message)
 }
@@ -30,6 +31,8 @@ type CompileError struct {
 	Diagnostics []Diagnostic
 }
 
+// Error returns the diagnostics, one per line, or "wren: compile error" if
+// there are none.
 func (e *CompileError) Error() string {
 	if len(e.Diagnostics) == 0 {
 		return "wren: compile error"
@@ -48,6 +51,7 @@ type Frame struct {
 	Function string // for example "Foo.bar(_)" or "(script)"
 }
 
+// String formats f as "module:line in function".
 func (f Frame) String() string {
 	return fmt.Sprintf("%s:%d in %s", f.Module, f.Line, f.Function)
 }
@@ -67,6 +71,8 @@ type RuntimeError struct {
 	causes []error
 }
 
+// Error returns the message, prefixed with "module:line: " of the innermost
+// stack frame if there is one.
 func (e *RuntimeError) Error() string {
 	if len(e.Stack) > 0 {
 		f := e.Stack[0]

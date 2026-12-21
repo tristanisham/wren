@@ -43,6 +43,7 @@ const (
 	SlotUnknown = SlotType(vm.TypeUnknown)
 )
 
+// String returns the name of the slot type, such as "bool" or "list".
 func (t SlotType) String() string {
 	switch t {
 	case SlotBool:
