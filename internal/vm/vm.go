@@ -164,7 +164,7 @@ func (vm *VM) bindMethodValue(methodType Code, symbol int, module *ObjModule, cl
 
 	var method Method
 	if methodValue.isString() {
-		name := methodValue.asCString()
+		name := methodValue.asGoString()
 		method.typ = methodForeign
 		foreign := vm.findForeignMethod(moduleName(module), className,
 			methodType == opMethodStatic, name)
@@ -316,7 +316,7 @@ func (vm *VM) compileInModule(name Value, source string, isExpression, printErro
 func (vm *VM) validateSuperclass(name Value, superclassValue Value, numFields int) Value {
 	// Make sure the superclass is a class.
 	if !superclassValue.isClass() {
-		return newStringVal(vm, "Class '"+name.asCString()+
+		return newStringVal(vm, "Class '"+name.asGoString()+
 			"' cannot inherit from a non-class object.")
 	}
 
@@ -334,22 +334,22 @@ func (vm *VM) validateSuperclass(name Value, superclassValue Value, numFields in
 		superclass == vm.boolClass ||
 		superclass == vm.nullClass ||
 		superclass == vm.numClass {
-		return newStringVal(vm, "Class '"+name.asCString()+
+		return newStringVal(vm, "Class '"+name.asGoString()+
 			"' cannot inherit from built-in class '"+superclass.name.value+"'.")
 	}
 
 	if superclass.numFields == -1 {
-		return newStringVal(vm, "Class '"+name.asCString()+
+		return newStringVal(vm, "Class '"+name.asGoString()+
 			"' cannot inherit from foreign class '"+superclass.name.value+"'.")
 	}
 
 	if numFields == -1 && superclass.numFields > 0 {
-		return newStringVal(vm, "Foreign class '"+name.asCString()+
+		return newStringVal(vm, "Foreign class '"+name.asGoString()+
 			"' may not inherit from a class with fields.")
 	}
 
 	if superclass.numFields+numFields > maxFields {
-		return newStringVal(vm, "Class '"+name.asCString()+
+		return newStringVal(vm, "Class '"+name.asGoString()+
 			"' may not have more than 255 fields, including inherited ones.")
 	}
 
@@ -504,23 +504,23 @@ func (vm *VM) resolveModule(name Value) Value {
 	if importer != nil {
 		importerName = importer.value
 	}
-	resolved, ok := vm.config.ResolveModuleFn(vm, importerName, name.asCString())
+	resolved, ok := vm.config.ResolveModuleFn(vm, importerName, name.asGoString())
 	if !ok {
 		importerValue := "(null)"
 		if importer != nil {
 			importerValue = importer.value
 		}
 		vm.fiber.error = newStringVal(vm, "Could not resolve module '"+
-			name.asCString()+"' imported from '"+importerValue+"'.")
+			name.asGoString()+"' imported from '"+importerValue+"'.")
 		return nullVal
 	}
 
 	// If they resolved to the exact same string, we don't need to copy it.
-	if resolved == name.asCString() {
+	if resolved == name.asGoString() {
 		return name
 	}
 
-	return newStringVal(vm, cString(resolved))
+	return newStringVal(vm, resolved)
 }
 
 func (vm *VM) importModule(name Value) Value {
@@ -540,13 +540,13 @@ func (vm *VM) importModule(name Value) Value {
 
 	// Let the host try to provide the module.
 	if vm.config.LoadModuleFn != nil {
-		result, found = vm.config.LoadModuleFn(vm, name.asCString())
+		result, found = vm.config.LoadModuleFn(vm, name.asGoString())
 	}
 
 	// If the host didn't provide it, see if it's a built in optional module.
 	if !found {
 		result.OnComplete = nil
-		nameString := name.asCString()
+		nameString := name.asGoString()
 		if nameString == "meta" {
 			result.Source = metaSource
 			found = true
@@ -558,20 +558,20 @@ func (vm *VM) importModule(name Value) Value {
 	}
 
 	if !found {
-		vm.fiber.error = newStringVal(vm, "Could not load module '"+name.asCString()+"'.")
+		vm.fiber.error = newStringVal(vm, "Could not load module '"+name.asGoString()+"'.")
 		return nullVal
 	}
 
-	moduleClosure := vm.compileInModule(name, cString(result.Source), false, true)
+	moduleClosure := vm.compileInModule(name, result.Source, false, true)
 
 	// Now that we're done, give the result back in case there's cleanup to
 	// do.
 	if result.OnComplete != nil {
-		result.OnComplete(vm, name.asCString(), result)
+		result.OnComplete(vm, name.asGoString(), result)
 	}
 
 	if moduleClosure == nil {
-		vm.fiber.error = newStringVal(vm, "Could not compile module '"+name.asCString()+"'.")
+		vm.fiber.error = newStringVal(vm, "Could not compile module '"+name.asGoString()+"'.")
 		return nullVal
 	}
 
@@ -1507,12 +1507,11 @@ func (vm *VM) interpret(module *string, source string) InterpretResult {
 func (vm *VM) compileSource(module *string, source string, isExpression, printErrors bool) *ObjClosure {
 	nameValue := nullVal
 	if module != nil {
-		nameValue = newStringVal(vm, cString(*module))
+		nameValue = newStringVal(vm, *module)
 	}
 
-	// The source is not cut at a NUL byte: the lexer stops at one, as C's
-	// does, except after an unterminated raw string, where C's lexer steps
-	// over it and goes on reading the bytes after it.
+	// The source is used whole: a NUL byte in it is an ordinary character
+	// (see atEnd in the compiler), not the end of the source as in C.
 	return vm.compileInModule(nameValue, source, isExpression, printErrors)
 }
 

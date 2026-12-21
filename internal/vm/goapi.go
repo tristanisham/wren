@@ -87,7 +87,7 @@ func (c *toGo) value(v Value) any {
 	case v.isNum():
 		return v.asNum()
 	case v.isString():
-		return v.asCString()
+		return v.asGoString()
 	case v.isList():
 		list := v.asList()
 		if s, ok := c.lists[list]; ok {

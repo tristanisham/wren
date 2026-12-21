@@ -13,7 +13,7 @@ func debugPrintStackTrace(vm *VM) {
 
 	fiber := vm.fiber
 	if fiber.error.isString() {
-		vm.config.ErrorFn(vm, ErrorRuntime, "", -1, cString(fiber.error.asCString()))
+		vm.config.ErrorFn(vm, ErrorRuntime, "", -1, fiber.error.asGoString())
 	} else {
 		// TODO: Print something a little useful here. Maybe the name of the
 		// error's class?
@@ -54,6 +54,6 @@ func (vm *VM) printStackFrame(fn *ObjFn, ip int) {
 	// -1 because IP has advanced past the instruction that it just
 	// executed.
 	line := fn.debug.sourceLines[ip-1]
-	vm.config.ErrorFn(vm, ErrorStackTrace, cString(fn.module.name.value), line,
-		cString(fn.debug.name))
+	vm.config.ErrorFn(vm, ErrorStackTrace, fn.module.name.value, line,
+		fn.debug.name)
 }

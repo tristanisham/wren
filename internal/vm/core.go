@@ -817,7 +817,7 @@ func primNumFromString(vm *VM, args []Value) bool {
 		return false
 	}
 
-	s := args[1].asCString()
+	s := args[1].asGoString()
 
 	// Corner case: Can't parse an empty string.
 	if len(s) == 0 {
@@ -1278,7 +1278,7 @@ func primStringFromByte(vm *VM, args []Value) bool {
 }
 
 func primStringByteAt(vm *VM, args []Value) bool {
-	s := args[0].asCString()
+	s := args[0].asGoString()
 
 	index := validateIndex(vm, args[1], uint32(len(s)), "Index")
 	if index == -1 {
@@ -1290,12 +1290,12 @@ func primStringByteAt(vm *VM, args []Value) bool {
 }
 
 func primStringByteCount(vm *VM, args []Value) bool {
-	args[0] = numVal(float64(len(args[0].asCString())))
+	args[0] = numVal(float64(len(args[0].asGoString())))
 	return true
 }
 
 func primStringCodePointAt(vm *VM, args []Value) bool {
-	s := args[0].asCString()
+	s := args[0].asGoString()
 
 	index := validateIndex(vm, args[1], uint32(len(s)), "Index")
 	if index == -1 {
@@ -1318,8 +1318,8 @@ func primStringContains(vm *VM, args []Value) bool {
 		return false
 	}
 
-	s := args[0].asCString()
-	search := args[1].asCString()
+	s := args[0].asGoString()
+	search := args[1].asGoString()
 
 	args[0] = boolVal(stringFind(s, search, 0) != -1)
 	return true
@@ -1330,8 +1330,8 @@ func primStringEndsWith(vm *VM, args []Value) bool {
 		return false
 	}
 
-	s := args[0].asCString()
-	search := args[1].asCString()
+	s := args[0].asGoString()
+	search := args[1].asGoString()
 
 	// Edge case: If the search string is longer then return false right
 	// away.
@@ -1349,8 +1349,8 @@ func primStringIndexOf1(vm *VM, args []Value) bool {
 		return false
 	}
 
-	s := args[0].asCString()
-	search := args[1].asCString()
+	s := args[0].asGoString()
+	search := args[1].asGoString()
 
 	args[0] = numVal(float64(stringFind(s, search, 0)))
 	return true
@@ -1361,8 +1361,8 @@ func primStringIndexOf2(vm *VM, args []Value) bool {
 		return false
 	}
 
-	s := args[0].asCString()
-	search := args[1].asCString()
+	s := args[0].asGoString()
+	search := args[1].asGoString()
 	start := validateIndex(vm, args[2], uint32(len(s)), "Start")
 	if start == -1 {
 		return false
@@ -1373,7 +1373,7 @@ func primStringIndexOf2(vm *VM, args []Value) bool {
 }
 
 func primStringIterate(vm *VM, args []Value) bool {
-	s := args[0].asCString()
+	s := args[0].asGoString()
 
 	// If we're starting the iteration, return the first index.
 	if args[1].isNull() {
@@ -1412,7 +1412,7 @@ func primStringIterate(vm *VM, args []Value) bool {
 }
 
 func primStringIterateByte(vm *VM, args []Value) bool {
-	s := args[0].asCString()
+	s := args[0].asGoString()
 
 	// If we're starting the iteration, return the first index.
 	if args[1].isNull() {
@@ -1461,8 +1461,8 @@ func primStringStartsWith(vm *VM, args []Value) bool {
 		return false
 	}
 
-	s := args[0].asCString()
-	search := args[1].asCString()
+	s := args[0].asGoString()
+	search := args[1].asGoString()
 
 	// Edge case: If the search string is longer then return false right
 	// away.
@@ -1479,7 +1479,7 @@ func primStringPlus(vm *VM, args []Value) bool {
 	if !validateString(vm, args[1], "Right operand") {
 		return false
 	}
-	args[0] = newStringVal(vm, args[0].asCString()+args[1].asCString())
+	args[0] = newStringVal(vm, args[0].asGoString()+args[1].asGoString())
 	return true
 }
 
@@ -1537,11 +1537,7 @@ func primSystemGC(vm *VM, args []Value) bool {
 
 func primSystemWriteString(vm *VM, args []Value) bool {
 	if vm.config.WriteFn != nil {
-		text := args[1].asCString()
-		if !vm.config.KeepNUL {
-			text = cString(text)
-		}
-		vm.config.WriteFn(vm, text)
+		vm.config.WriteFn(vm, args[1].asGoString())
 	}
 
 	args[0] = args[1]

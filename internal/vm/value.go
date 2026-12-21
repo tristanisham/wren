@@ -164,7 +164,7 @@ func (v Value) asMap() *ObjMap           { return (*ObjMap)(v.ptr(objMap)) }
 func (v Value) asModule() *ObjModule     { return (*ObjModule)(v.ptr(objModule)) }
 func (v Value) asRange() *ObjRange       { return (*ObjRange)(v.ptr(objRange)) }
 func (v Value) asString() *ObjString     { return (*ObjString)(v.ptr(objString)) }
-func (v Value) asCString() string        { return v.asString().value }
+func (v Value) asGoString() string       { return v.asString().value }
 
 // header returns the header of an object value.
 func (v Value) header() *Obj { return (*Obj)(v.p) }

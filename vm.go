@@ -127,7 +127,6 @@ func NewWithContext(ctx context.Context, opts ...Option) *VM {
 
 	var cfg vm.Configuration
 	vm.InitConfiguration(&cfg)
-	cfg.KeepNUL = true
 	cfg.WriteFn = func(_ *vm.VM, text string) {
 		if v.out != nil {
 			io.WriteString(v.out, text)

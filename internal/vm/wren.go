@@ -187,10 +187,6 @@ type Configuration struct {
 
 	// UserData is arbitrary data the host can attach to the VM.
 	UserData any
-
-	// KeepNUL passes text to WriteFn whole. By default it is cut at the first
-	// NUL byte, as the C API's const char* is. Not part of the C API.
-	KeepNUL bool
 }
 
 // InterpretResult is the outcome of interpreting or calling code.
@@ -486,7 +482,7 @@ func (vm *VM) GetSlotBool(slot int) bool {
 //
 // It is an error to call this if the slot does not contain a string.
 func (vm *VM) GetSlotBytes(slot int) []byte {
-	return []byte(vm.slot(slot).asCString())
+	return []byte(vm.slot(slot).asGoString())
 }
 
 // GetSlotDouble reads a number from slot.
@@ -515,7 +511,7 @@ func (vm *VM) GetSlotForeign(slot int) []byte {
 //
 // It is an error to call this if the slot does not contain a string.
 func (vm *VM) GetSlotString(slot int) string {
-	return vm.slot(slot).asCString()
+	return vm.slot(slot).asGoString()
 }
 
 // GetSlotHandle creates a handle for the value stored in slot.
@@ -577,11 +573,10 @@ func (vm *VM) SetSlotNull(slot int) { *vm.slot(slot) = nullVal }
 
 // SetSlotString stores the string text in slot.
 //
-// The text is copied to a new string within Wren's heap. As in C, the
-// string ends at the first NUL byte, if any. Use SetSlotBytes to store a
-// string containing NUL bytes.
+// The text is copied to a new string within Wren's heap, NUL bytes
+// included.
 func (vm *VM) SetSlotString(slot int, text string) {
-	*vm.slot(slot) = newStringVal(vm, cString(text))
+	*vm.slot(slot) = newStringVal(vm, text)
 }
 
 // SetSlotHandle stores the value captured in handle in slot.
@@ -702,11 +697,11 @@ func (vm *VM) RemoveMapValue(mapSlot, keySlot, removedValueSlot int) {
 // GetVariable looks up the top level variable with name in resolved module
 // and stores it in slot.
 func (vm *VM) GetVariable(module, name string, slot int) {
-	moduleObj := vm.getModule(newStringVal(vm, cString(module)))
+	moduleObj := vm.getModule(newStringVal(vm, module))
 	if moduleObj == nil {
 		panic("Could not find module.")
 	}
-	variableSlot := moduleObj.variableNames.find(cString(name))
+	variableSlot := moduleObj.variableNames.find(name)
 	if variableSlot == -1 {
 		panic("Could not find variable.")
 	}
@@ -717,17 +712,17 @@ func (vm *VM) GetVariable(module, name string, slot int) {
 // returns false if not found. The module must be imported at the time, use
 // HasModule to ensure that before calling.
 func (vm *VM) HasVariable(module, name string) bool {
-	moduleObj := vm.getModule(newStringVal(vm, cString(module)))
+	moduleObj := vm.getModule(newStringVal(vm, module))
 	if moduleObj == nil {
 		panic("Could not find module.")
 	}
-	return moduleObj.variableNames.find(cString(name)) != -1
+	return moduleObj.variableNames.find(name) != -1
 }
 
 // HasModule returns true if module has been imported/resolved before, false
 // if not.
 func (vm *VM) HasModule(module string) bool {
-	return vm.getModule(newStringVal(vm, cString(module))) != nil
+	return vm.getModule(newStringVal(vm, module)) != nil
 }
 
 // AbortFiber sets the current fiber to be aborted, and uses the value in
@@ -741,14 +736,3 @@ func (vm *VM) GetUserData() any { return vm.config.UserData }
 
 // SetUserData sets user data associated with the VM.
 func (vm *VM) SetUserData(userData any) { vm.config.UserData = userData }
-
-// cString truncates s at its first NUL byte, mirroring how the C API treats
-// const char* arguments.
-func cString(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] == 0 {
-			return s[:i]
-		}
-	}
-	return s
-}

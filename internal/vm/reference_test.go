@@ -20,48 +20,6 @@ var referenceTests = []struct {
 		result: ResultRuntimeError,
 	},
 	{
-		name:   "nul_raw_string",
-		source: "\"\"\"t\u0000his string has no close quote",
-		stdout: "",
-		stderr: "[./test line 1] Error: Unterminated raw string.\n[./test line 1] Error at 'his': Expect end of file.\n",
-		result: ResultCompileError,
-	},
-	{
-		name:   "nul_raw_string_closed",
-		source: "\"\"\"a\u0000b\"\"\"\nSystem.print(1)\n",
-		stdout: "",
-		stderr: "[./test line 1] Error: Unterminated raw string.\n[./test line 2] Error: Unterminated raw string.\n[./test line 1] Error at 'b': Expect end of file.\n",
-		result: ResultCompileError,
-	},
-	{
-		name:   "nul_in_string",
-		source: "System.print(\"x\u0000y\")\n",
-		stdout: "",
-		stderr: "[./test line 1] Error: Unterminated string.\n[./test line 1] Error at end of file: Expect ')' after arguments.\n",
-		result: ResultCompileError,
-	},
-	{
-		name:   "nul_in_comment",
-		source: "// c\u0000\nSystem.print(2)\n",
-		stdout: "",
-		stderr: "",
-		result: ResultSuccess,
-	},
-	{
-		name:   "nul_in_block_comment",
-		source: "/* \u0000 */ System.print(3)\n",
-		stdout: "",
-		stderr: "[./test line 1] Error: Unterminated block comment.\n",
-		result: ResultCompileError,
-	},
-	{
-		name:   "nul_between_statements",
-		source: "System.print(4) \u0000 System.print(5)\n",
-		stdout: "4\n",
-		stderr: "",
-		result: ResultSuccess,
-	},
-	{
 		name:   "getters_setters",
 		source: getterSetterSource,
 		stdout: "1\nnull\n5\n5\nwhy\nwhy\n5\n7\n7\n7\nwhy\nB.x 2\n3\n4\n4\n10\n10\nB.x 11\n11\nwhy\n10\nfiber\nfiber\nnull\n",
@@ -339,5 +297,39 @@ func TestUnterminatedRawStringAtEnd(t *testing.T) {
 		if !strings.HasPrefix(stderr.String(), "Error: Unterminated raw string.\n") {
 			t.Errorf("%q: errors = %q", source, stderr.String())
 		}
+	}
+}
+
+// A hex number at the very end of the source, with nothing after it.
+func TestHexNumberAtEndOfSource(t *testing.T) {
+	var stdout strings.Builder
+	var config Configuration
+	InitConfiguration(&config)
+	config.WriteFn = func(_ *VM, text string) { stdout.WriteString(text) }
+	config.ErrorFn = func(_ *VM, _ ErrorType, _ string, _ int, message string) { t.Error(message) }
+	vm := NewVM(&config)
+	defer vm.Free()
+	if result := vm.Interpret("main", "System.print(0x1F)\nvar y = 0xFF"); result != ResultSuccess {
+		t.Fatalf("result = %v, want ResultSuccess", result)
+	}
+	if got := stdout.String(); got != "31\n" {
+		t.Errorf("stdout = %q, want %q", got, "31\n")
+	}
+}
+
+// The newline after an unterminated raw string still counts, so the
+// end-of-file error that follows is on the line after it, as in C.
+func TestUnterminatedRawStringLine(t *testing.T) {
+	var lines []int
+	var config Configuration
+	InitConfiguration(&config)
+	config.ErrorFn = func(_ *VM, _ ErrorType, _ string, line int, _ string) {
+		lines = append(lines, line)
+	}
+	vm := NewVM(&config)
+	defer vm.Free()
+	vm.Interpret("main", "System.print(\"\"\"ab\n")
+	if want := []int{1, 2}; len(lines) < 2 || lines[0] != want[0] || lines[1] != want[1] {
+		t.Errorf("error lines = %v, want %v first", lines, want)
 	}
 }

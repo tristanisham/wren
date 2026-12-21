@@ -379,7 +379,7 @@ func (p *parser) printError(line int, label string, message string) {
 		moduleName = p.module.name.value
 	}
 
-	p.vm.config.ErrorFn(p.vm, ErrorCompile, moduleName, line, cString(full))
+	p.vm.config.ErrorFn(p.vm, ErrorCompile, moduleName, line, full)
 }
 
 // lexError outputs a lexical error.
@@ -535,29 +535,36 @@ func isName(c byte) bool {
 // isDigit returns true if c is a digit.
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
-// peekChar returns the current character the parser is sitting on.
+// atEnd reports whether the parser has consumed the whole source. Unlike
+// C's lexer, which stops at the first NUL byte, this goes by position: a NUL
+// byte is an ordinary character.
+func (p *parser) atEnd() bool { return p.currentChar >= len(p.source) }
+
+// peekChar returns the current character the parser is sitting on, or 0 at
+// the end of the source (check atEnd to tell that from a NUL byte).
 func (p *parser) peekChar() byte {
-	if p.currentChar >= len(p.source) || p.currentChar < 0 {
+	if p.atEnd() {
 		return 0
 	}
 	return p.source[p.currentChar]
 }
 
-// peekNextChar returns the character after the current character.
+// peekNextChar returns the character after the current character, or 0 if
+// there is none.
 func (p *parser) peekNextChar() byte {
-	// If we're at the end of the source, don't read past it.
-	if p.peekChar() == 0 {
-		return 0
-	}
 	if p.currentChar+1 >= len(p.source) {
 		return 0
 	}
 	return p.source[p.currentChar+1]
 }
 
-// nextChar advances the parser forward one character.
+// nextChar advances the parser forward one character. At the end of the
+// source it returns 0 and stays there.
 func (p *parser) nextChar() byte {
-	c := p.peekChar()
+	if p.atEnd() {
+		return 0
+	}
+	c := p.source[p.currentChar]
 	p.currentChar++
 	if c == '\n' {
 		p.currentLine++
@@ -577,16 +584,8 @@ func (p *parser) matchChar(c byte) bool {
 // makeToken sets the parser's next token to the given type and the current
 // character range.
 func (p *parser) makeToken(typ tokenType) {
-	end := p.currentChar
-	if end > len(p.source) {
-		end = len(p.source)
-	}
-	start := p.tokenStart
-	if start > end {
-		start = end
-	}
 	p.next.typ = typ
-	p.next.text = p.source[start:end]
+	p.next.text = p.source[p.tokenStart:p.currentChar]
 	p.next.line = p.currentLine
 
 	// Make line tokens appear on the line containing the "\n".
@@ -607,7 +606,7 @@ func (p *parser) twoCharToken(c byte, two, one tokenType) {
 
 // skipLineComment skips the rest of the current line.
 func (p *parser) skipLineComment() {
-	for p.peekChar() != '\n' && p.peekChar() != 0 {
+	for p.peekChar() != '\n' && !p.atEnd() {
 		p.nextChar()
 	}
 }
@@ -616,7 +615,7 @@ func (p *parser) skipLineComment() {
 func (p *parser) skipBlockComment() {
 	nesting := 1
 	for nesting > 0 {
-		if p.peekChar() == 0 {
+		if p.atEnd() {
 			p.lexError("Unterminated block comment.")
 			return
 		}
@@ -644,6 +643,9 @@ func (p *parser) skipBlockComment() {
 // a-f, or A-F) and returns its numeric value. If the character isn't a hex
 // digit, returns -1.
 func (p *parser) readHexDigit() int {
+	if p.atEnd() {
+		return -1
+	}
 	c := p.nextChar()
 	if c >= '0' && c <= '9' {
 		return int(c - '0')
@@ -655,8 +657,7 @@ func (p *parser) readHexDigit() int {
 		return int(c-'A') + 10
 	}
 
-	// Don't consume it if it isn't expected. Keeps us from reading past the
-	// end of an unterminated string.
+	// Not a hex digit: leave it for the caller.
 	p.currentChar--
 	return -1
 }
@@ -761,12 +762,8 @@ func (p *parser) readName(typ tokenType, firstChar byte) {
 func (p *parser) readHexEscape(digits int, description string) int {
 	value := 0
 	for i := 0; i < digits; i++ {
-		if p.peekChar() == '"' || p.peekChar() == 0 {
+		if p.peekChar() == '"' || p.atEnd() {
 			p.lexError("Incomplete %s escape sequence.", description)
-
-			// Don't consume it if it isn't expected. Keeps us from reading
-			// past the end of an unterminated string.
-			p.currentChar--
 			break
 		}
 
@@ -796,6 +793,7 @@ func (p *parser) readUnicodeEscape(b *[]byte, length int) {
 
 func (p *parser) readRawString() {
 	var str []byte
+	unterminated := false
 
 	// Consume the second and third ".
 	p.nextChar()
@@ -848,21 +846,25 @@ func (p *parser) readRawString() {
 			skipStart = -1
 		}
 
-		if c == 0 || c1 == 0 || c2 == 0 {
+		// Fewer than the two characters of a closing """ are left after c.
+		if p.currentChar+1 >= len(p.source) {
 			p.lexError("Unterminated raw string.")
-
-			// Don't consume it if it isn't expected. Keeps us from reading
-			// past the end of an unterminated string.
-			p.currentChar--
+			// Consume what is left so a final newline is still counted.
+			for !p.atEnd() {
+				p.nextChar()
+			}
+			unterminated = true
 			break
 		}
 
 		str = append(str, c)
 	}
 
-	// Consume the second and third ".
-	p.nextChar()
-	p.nextChar()
+	if !unterminated {
+		// Consume the second and third ".
+		p.nextChar()
+		p.nextChar()
+	}
 
 	offset := 0
 	count := len(str)
@@ -897,21 +899,17 @@ func (p *parser) readString() {
 	typ := tokenString
 
 	for {
+		if p.atEnd() {
+			p.lexError("Unterminated string.")
+			break
+		}
+
 		c := p.nextChar()
 		if c == '"' {
 			break
 		}
 		if c == '\r' {
 			continue
-		}
-
-		if c == 0 {
-			p.lexError("Unterminated string.")
-
-			// Don't consume it if it isn't expected. Keeps us from reading
-			// past the end of an unterminated string.
-			p.currentChar--
-			break
 		}
 
 		if c == '%' {
@@ -994,7 +992,7 @@ func (p *parser) nextToken() {
 		return
 	}
 
-	for p.peekChar() != 0 {
+	for !p.atEnd() {
 		p.tokenStart = p.currentChar
 
 		c := p.nextChar()

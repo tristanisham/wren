@@ -90,10 +90,11 @@ build uses (`src/embed.go`).
 
 ### Engine changes from the 1:1 branch
 
-Small additions, none of which change the behavior of Wren code: foreign
-objects can hold a Go value (`SetSlotNewForeignValue`, with a finalizer that
-receives it), `Interrupt`/`ClearInterrupt`, `GetSlotGo`/`SetSlotGo`
-conversions, and a `KeepNUL` option for output.
+Small additions: foreign objects can hold a Go value
+(`SetSlotNewForeignValue`, with a finalizer that receives it),
+`Interrupt`/`ClearInterrupt` and `GetSlotGo`/`SetSlotGo` conversions. The
+one change to how Wren code behaves is that strings are Go strings, not C
+strings: a NUL byte is an ordinary character everywhere (see below).
 
 ### Speed-focused engine
 
@@ -209,9 +210,12 @@ them.
   finalize unreachable foreign objects exactly as before. Collections that
   the C VM starts automatically happen at points decided by an approximate
   byte count, so *automatic* finalization timing can differ.
-* **Strings**: Go strings replace `const char*`. Values the C API passes to
-  the host as C strings (write, error messages) are still cut at the first
-  NUL byte, but `GetSlotString` returns the whole Go string.
+* **Strings**: Go strings replace `const char*`, and nothing is cut at a NUL
+  byte: output, error messages, module and variable names and
+  `SetSlotString` keep every byte. In source code a NUL byte is an ordinary
+  character: inside a string literal or comment it is kept, elsewhere it is
+  an `Invalid byte 0x0.` error. (C's lexer takes it for the end of the
+  source.)
 * **NULL results** from `resolveModuleFn` / `loadModuleFn` are an extra
   `ok bool` return value.
 * **Foreign data** is a `[]byte` of the requested size instead of `void*`.
