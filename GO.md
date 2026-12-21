@@ -117,14 +117,25 @@ identical to the C build), but its internals are reworked for Go:
   jumps and sizes every function's stack. Build with `-tags wren_checked`
   for ordinary bounds-checked indexing; the test suite passes both ways, and
   under the race detector's `checkptr` instrumentation.
+* **For-in loops** over a List or a Range run one instruction per
+  iteration (`FOR_ITER`, not in the C bytecode) instead of eight and two
+  primitive calls. The compiler places it in front of the usual
+  `iterate(_)`/`iteratorValue(_)` code, which still runs for any other
+  sequence, so user-defined sequences and every error behave as before.
+* **Trivial getters and setters** (methods whose code is `_field` or
+  `_field = arg`) are run at the call site, without a call frame.
 * Method table entries are 32 bytes instead of 48, instances with up to 8
   fields are one allocation, lists double their capacity like C, and map
   probing uses a mask instead of a modulo.
 
-Garbage collection is Go's. Scripts that allocate heavily pay for it: on the
-`for` benchmark, which builds a million-element list, the run takes about
-half as long with `GOGC=off`. The package leaves GC settings to the host
-program (`debug.SetGCPercent`, `debug.SetMemoryLimit`, `GOGC`).
+Garbage collection is Go's. Scripts that allocate heavily pay for it. On the
+`for` benchmark, which builds a million-element list (16 MB of values the
+collector must scan), a run in this container takes 0.19s with the default
+settings, 0.11s with `GOMAXPROCS=1`, 0.10s with `GOGC=400` and 0.06s with
+`GOGC=off` (C: 0.07s). Most of the difference is the concurrent collector
+running alongside the copying of the growing list. The package leaves GC
+settings to the host program (`debug.SetGCPercent`, `debug.SetMemoryLimit`,
+`GOGC`, `GOMAXPROCS`).
 
 ## Engine layout (internal/vm)
 
@@ -227,22 +238,22 @@ vary by up to about 10%.
 
 | benchmark          |      C |    1:1 port | idiomatic API | this branch |
 | ------------------ | -----: | ----------: | ------------: | ----------: |
-| fib                | 0.186s |  2.09x |  2.05x | 0.96x |
-| for                | 0.072s |  3.96x |  4.21x | 3.12x |
-| method_call        | 0.100s |  1.94x |  1.93x | 1.18x |
-| delta_blue         | 0.102s |  2.03x |  1.98x | 1.39x |
-| binary_trees       | 0.193s |  1.85x |  1.82x | 1.32x |
-| binary_trees_gc    | 0.808s |  1.45x |  1.45x | 0.31x |
-| fibers             | 0.040s |  2.13x |  2.10x | 1.62x |
-| map_numeric        | 1.061s |  1.90x |  1.86x | 1.33x |
-| map_string         | 0.137s |  1.71x |  1.80x | 1.61x |
-| string_equals      | 0.166s |  2.30x |  2.18x | 1.19x |
-| api_call           | 0.050s |  1.84x |  1.91x | 1.09x |
-| api_foreign_method | 0.331s |  1.62x |  1.62x | 1.28x |
+| fib                | 0.182s |  2.08x |  2.05x | 1.01x |
+| for                | 0.073s |  4.32x |  3.91x | 2.31x |
+| method_call        | 0.098s |  1.91x |  1.96x | 1.07x |
+| delta_blue         | 0.102s |  1.91x |  2.00x | 1.02x |
+| binary_trees       | 0.192s |  1.77x |  1.76x | 1.30x |
+| binary_trees_gc    | 0.775s |  1.48x |  1.49x | 0.32x |
+| fibers             | 0.037s |  1.99x |  2.06x | 1.65x |
+| map_numeric        | 1.003s |  1.89x |  1.89x | 1.25x |
+| map_string         | 0.124s |  1.83x |  1.82x | 1.36x |
+| string_equals      | 0.164s |  2.08x |  2.05x | 0.97x |
+| api_call           | 0.049s |  1.77x |  1.78x | 1.00x |
+| api_foreign_method | 0.311s |  1.66x |  1.66x | 1.19x |
 
 `binary_trees_gc` calls `System.gc()` 3000 times. C walks and frees the heap
 each time; this branch has no foreign objects to finalize there, so it
 skips the walk (Go frees memory on its own schedule). It is not a
-like-for-like comparison. `for` is dominated by Go's garbage collector
-(about 1.9x C with `GOGC=off`).
+like-for-like comparison. `for` is dominated by Go's garbage collector (see
+above: about 0.85x C with `GOGC=off`).
 
