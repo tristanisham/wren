@@ -1,0 +1,180 @@
+package wren
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The expected output of these scripts is what the C implementation's test
+// runner (bin/wren_test, built from src/) prints for them.
+var referenceTests = []struct {
+	name, source, stdout, stderr string
+	result                       InterpretResult
+}{
+	{
+		name:   "foriter",
+		source: forIterSource,
+		stdout: "1\n2\n3\n1..1 1\ndown 3\ndown 2\ndown 1\ndown excl 3\ndown excl 2\nfrac 1.5\nfrac 2.5\nfrac 3.5\nfrac excl 1.5\nfrac excl 2.5\nfrac excl 3.5\nneg -2\nneg -3\nneg -4\nneg -5\nhalf 0\nshrink 1\nshrink 2\nshrink 3\ngrow 1\ngrow 2\ngrow 3\ngrow 4\ngrow 5\n[1, 2, 3]\n1 10\n3 10\n4 10\nseq0\nseq1\nseq2\na\nh\n\u00e9\nl\nl\no\n97\n98\n2870\n2\n4\n6\n5000050000\nreassign 1\nreassign 2\nreassign 3\n2\n4\n1\n2\n3\nnull\n9\n8\n10\n9\n11\n10\n",
+		stderr: "Null does not implement 'iterate(_)'.\n[./test line 79] in (script)\n",
+		result: ResultRuntimeError,
+	},
+	{
+		name:   "nul_raw_string",
+		source: "\"\"\"t\u0000his string has no close quote",
+		stdout: "",
+		stderr: "[./test line 1] Error: Unterminated raw string.\n[./test line 1] Error at 'his': Expect end of file.\n",
+		result: ResultCompileError,
+	},
+	{
+		name:   "nul_raw_string_closed",
+		source: "\"\"\"a\u0000b\"\"\"\nSystem.print(1)\n",
+		stdout: "",
+		stderr: "[./test line 1] Error: Unterminated raw string.\n[./test line 2] Error: Unterminated raw string.\n[./test line 1] Error at 'b': Expect end of file.\n",
+		result: ResultCompileError,
+	},
+	{
+		name:   "nul_in_string",
+		source: "System.print(\"x\u0000y\")\n",
+		stdout: "",
+		stderr: "[./test line 1] Error: Unterminated string.\n[./test line 1] Error at end of file: Expect ')' after arguments.\n",
+		result: ResultCompileError,
+	},
+	{
+		name:   "nul_in_comment",
+		source: "// c\u0000\nSystem.print(2)\n",
+		stdout: "",
+		stderr: "",
+		result: ResultSuccess,
+	},
+	{
+		name:   "nul_in_block_comment",
+		source: "/* \u0000 */ System.print(3)\n",
+		stdout: "",
+		stderr: "[./test line 1] Error: Unterminated block comment.\n",
+		result: ResultCompileError,
+	},
+	{
+		name:   "nul_between_statements",
+		source: "System.print(4) \u0000 System.print(5)\n",
+		stdout: "4\n",
+		stderr: "",
+		result: ResultSuccess,
+	},
+}
+
+func TestReferenceOutput(t *testing.T) {
+	for _, tt := range referenceTests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			var config Configuration
+			InitConfiguration(&config)
+			config.WriteFn = func(_ *VM, text string) { stdout.WriteString(text) }
+			config.ErrorFn = func(_ *VM, typ ErrorType, module string, line int, message string) {
+				switch typ {
+				case ErrorCompile:
+					stderr.WriteString("[" + module + " line " + strconv.Itoa(line) + "] " + message + "\n")
+				case ErrorRuntime:
+					stderr.WriteString(message + "\n")
+				case ErrorStackTrace:
+					stderr.WriteString("[" + module + " line " + strconv.Itoa(line) + "] in " + message + "\n")
+				}
+			}
+			vm := NewVM(&config)
+			defer vm.Free()
+			result := vm.Interpret("./test", tt.source)
+			if result != tt.result {
+				t.Errorf("result = %v, want %v", result, tt.result)
+			}
+			if got := stdout.String(); got != tt.stdout {
+				t.Errorf("stdout:\n%s\nwant:\n%s", got, tt.stdout)
+			}
+			if got := stderr.String(); got != tt.stderr {
+				t.Errorf("stderr:\n%s\nwant:\n%s", got, tt.stderr)
+			}
+		})
+	}
+}
+
+// forIterSource exercises the for-in loop protocol on built-in and
+// user-defined sequences.
+const forIterSource = `for (i in []) System.print("never")
+for (i in [1, 2, 3]) System.print(i)
+for (i in 1..1) System.print("1..1 %(i)")
+for (i in 1...1) System.print("never")
+for (i in 3..1) System.print("down %(i)")
+for (i in 3...1) System.print("down excl %(i)")
+for (i in 1.5..4) System.print("frac %(i)")
+for (i in 1.5...4) System.print("frac excl %(i)")
+for (i in -2..-5) System.print("neg %(i)")
+for (i in 0..0.5) System.print("half %(i)")
+var l = [1, 2, 3, 4, 5]
+for (i in l) {
+  System.print("shrink %(i)")
+  if (l.count > 2) l.removeAt(-1)
+}
+var g = [1]
+for (i in g) {
+  if (g.count < 5) g.add(i + 1)
+  System.print("grow %(i)")
+}
+var fns = []
+for (i in 1..3) fns.add(Fn.new { i })
+System.print(fns.map {|f| f.call() }.toList)
+for (i in 1..10) {
+  if (i == 2) continue
+  if (i == 5) break
+  for (j in [10, 20]) {
+    if (j == 20) break
+    System.print("%(i) %(j)")
+  }
+}
+class Seq {
+  construct new() {}
+  iterate(i) { i == null ? 0 : (i < 2 ? i + 1 : false) }
+  iteratorValue(i) { "seq%(i)" }
+}
+for (i in Seq.new()) System.print(i)
+for (k in {"a": 1}.keys) System.print(k)
+for (c in "héllo") System.print(c)
+for (b in "ab".bytes) System.print(b)
+var m = {}
+for (i in 1..20) m[i] = i * i
+var s = 0
+for (e in m) s = s + e.value
+System.print(s)
+for (i in (1..3).map {|x| x * 2 }) System.print(i)
+var big = (1..100000).toList
+var t = 0
+for (x in big) t = t + x
+System.print(t)
+var r = 1..3
+for (i in r) {
+  r = 10..12
+  System.print("reassign %(i)")
+}
+for (i in [1, 2]) {
+  var x = i * 2
+  System.print(x)
+}
+Fiber.new {
+  for (i in 1..3) { Fiber.yield(i) }
+}.call()
+var f = Fiber.new {
+  for (i in 1..3) Fiber.yield(i)
+}
+while (!f.isDone) System.print(f.call())
+for (i in 1..3) {
+  var a = i
+  var b = a + 1
+  var c = b + 1
+  var d = c + 1
+  var e = d + 1
+  var f2 = e + 1
+  var g2 = f2 + 1
+  var h = g2 + 1
+  var k = h + 1
+  for (z in [k, h]) System.print(z)
+}
+for (i in null) System.print("x")
+`
