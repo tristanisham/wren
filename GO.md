@@ -1,53 +1,19 @@
-# Wren in pure Go: idiomatic API, speed-focused engine
+# Wren implementation notes
 
-This branch adds a pure Go (no cgo) implementation of Wren 0.4.0 with an API
-designed for Go programs and an engine reworked for speed (see "Speed-focused
-engine" below). It has two layers:
+See [the README](README.md) for installation and usage. The root package
+provides the Go embedding API. `internal/vm` contains the compiler, virtual
+machine and built-in methods. `src/embed.go` embeds the Wren sources of the
+core library and the `meta` and `random` modules.
 
-* **`github.com/tristanisham/wren`** (the repository root) is the public
-  API: errors as values (`*CompileError`, `*RuntimeError`), output to any
-  `io.Writer`, modules loaded from an `fs.FS`, cancellation with
-  `context.Context`, Go functions as Wren methods, Go values inside foreign
-  objects, and automatic conversion between Wren and Go values.
-* **`internal/vm`** is the engine: it started as the function-for-function
-  port of the C VM on the `claude/confident-ride-fh8dzu` branch, which passes the whole
-  official test suite with output identical to the C build. It is internal,
-  so it can change without breaking users of the public API.
+| Branch | Purpose |
+| --- | --- |
+| `archive` | Original C implementation |
+| `claude/confident-ride-fh8dzu` | Function-for-function Go port of the C VM |
+| `claude/confident-ride-fh8dzu-idiomatic` | Go embedding API with the reference engine |
+| `claude/confident-ride-fh8dzu-fast` | Go engine optimized for speed |
+| `master` | Go library, scripts, tests and tooling |
 
-```go
-v := wren.New(wren.WithOutput(os.Stdout), wren.WithModules(os.DirFS("scripts")))
-defer v.Close()
-
-v.Define("main", "Host", wren.Class{Methods: map[string]wren.Func{
-	"static env(_)": func(args []any) (any, error) {
-		name, _ := args[1].(string)
-		return os.Getenv(name), nil
-	},
-}})
-
-ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-defer cancel()
-err := v.InterpretContext(ctx, "main", `
-foreign class Host {
-  foreign static env(name)
-}
-System.print(Host.env("HOME"))
-`)
-var re *wren.RuntimeError
-if errors.As(err, &re) {
-	fmt.Println(re.Message, re.Stack)
-}
-```
-
-See the package documentation (`go doc github.com/tristanisham/wren`) and
-`example_test.go` for the rest: `Lookup` and `Handle.Call`, `Variable`,
-foreign classes with `Class.New` and `Finalize`, `Instance`, `Retain`.
-
-The Wren-language half of the core library (`src/vm/wren_core.wren`) and the
-optional `meta` and `random` modules are embedded from the same files the C
-build uses (`src/embed.go`).
-
-### Design notes
+## Embedding API
 
 * A `VM` is not safe for concurrent use, and Wren code cannot run Go code
   that calls back into the same VM: `Interpret` or `Call` from inside a
@@ -88,19 +54,11 @@ build uses (`src/embed.go`).
   and maps are used in place instead of copied. Unlike C, a slot index past
   `Count` or a value of the wrong type panics instead of reading garbage.
 
-### Engine changes from the 1:1 branch
+## Engine
 
-Small additions: foreign objects can hold a Go value
-(`SetSlotNewForeignValue`, with a finalizer that receives it),
-`Interrupt`/`ClearInterrupt` and `GetSlotGo`/`SetSlotGo` conversions. The
-one change to how Wren code behaves is that strings are Go strings, not C
-strings: a NUL byte is an ordinary character everywhere (see below).
-
-### Speed-focused engine
-
-The engine keeps the C implementation's compiler, bytecode and core library,
-so Wren code behaves the same (the official suite passes in full, with output
-identical to the C build), but its internals are reworked for Go:
+The engine targets Wren 0.4.0 language behavior. Programs should avoid
+depending on map iteration order, the timing of automatic finalization,
+or the last printed digit of platform math functions.
 
 * **Values** are 16 bytes: an `unsafe.Pointer` and NaN-tagged bits that also
   carry the object's type, instead of an interface plus bits (24 bytes).
@@ -116,8 +74,8 @@ identical to the C build), but its internals are reworked for Go:
 * **Bytecode and stack slots are read without bounds checks** in the
   interpreter loop, as in C: the compiler emits only in-range operands and
   jumps and sizes every function's stack. Build with `-tags wren_checked`
-  for ordinary bounds-checked indexing; the test suite passes both ways, and
-  under the race detector's `checkptr` instrumentation.
+  for ordinary bounds-checked indexing. The test suite passes both ways and
+  with `-gcflags=all=-d=checkptr=2`.
 * **For-in loops** over a List or a Range run one instruction per
   iteration (`FOR_ITER`, not in the C bytecode) instead of eight and two
   primitive calls. The compiler places it in front of the usual
@@ -125,22 +83,24 @@ identical to the C build), but its internals are reworked for Go:
   sequence, so user-defined sequences and every error behave as before.
 * **Trivial getters and setters** (methods whose code is `_field` or
   `_field = arg`) are run at the call site, without a call frame.
-* Method table entries are 32 bytes instead of 48, instances with up to 8
-  fields are one allocation, lists double their capacity like C, and map
-  probing uses a mask instead of a modulo.
-
-Garbage collection is Go's. Scripts that allocate heavily pay for it. On the
-`for` benchmark, which builds a million-element list (16 MB of values the
-collector must scan), a run in this container takes 0.19s with the default
-settings, 0.11s with `GOMAXPROCS=1`, 0.10s with `GOGC=400` and 0.06s with
-`GOGC=off` (C: 0.07s). Most of the difference is the concurrent collector
-running alongside the copying of the growing list. The package leaves GC
-settings to the host program (`debug.SetGCPercent`, `debug.SetMemoryLimit`,
-`GOGC`, `GOMAXPROCS`).
+* The compiler keeps the first four locals inline and grows local and
+  captured-variable storage as needed. Instances with up to eight fields
+  share an allocation with their fields. Small fibers start with an
+  embedded stack and first call frame.
+* Lists built by appending numbers, booleans or null store just their
+  64-bit values. Dense maps with nonnegative integer keys and scalar
+  values can index a similar buffer directly. These buffers contain no
+  pointers for Go to scan. Adding an object moves values into storage
+  with GC-visible pointers. Sparse or mixed keys use the hash table.
+* The interpreter combines adjacent string additions when the next value
+  is a string literal or local. A method call or a non-string operand
+  ends the chain. String hashes are computed on first use as keys.
+* Calls with no cancelable context skip watcher setup. The VM leaves
+  process-wide garbage collection and scheduling settings to the host.
 
 ## Engine layout (internal/vm)
 
-| Go file | C source |
+| Go file | C source on `archive` |
 | --- | --- |
 | `wren.go` | `wren.h`, public API in `wren_vm.c` |
 | `vm.go` | `wren_vm.c` (interpreter loop, fibers, modules) |
@@ -164,7 +124,9 @@ go build -o bin/wren_test_go ./cmd/wren_test
 python3 util/test.py --suffix _go             # the upstream harness
 ```
 
-Both report 866 tests / 3861 expectations passing, the same as the C build.
+Both report 866 tests / 3860 expectations passing. The fast
+port omits one C-specific expectation for output truncated at a NUL byte.
+`TestOutput` in `wren_test.go` checks that Go preserves the entire string.
 `go test` also runs `internal/vm/libm_test.go`, which checks the math
 functions against 6300 results recorded from glibc
 (`internal/vm/testdata/libm_glibc.txt`), and the tests and examples of the
@@ -233,31 +195,34 @@ them.
 
 ## Benchmarks
 
-The bundled benchmarks (`test/benchmark`), best of 5 runs each, wall-clock
-time of the `wren_test` runner, on a 4-core x86-64 Linux container. C is
-upstream's release build (`make config=release_64bit`: GCC 13.3, `-O2`, NaN
-tagging, computed goto). All Go builds use Go 1.27.5 with default settings
-(`GOGC=100`). Ratios are time relative to C (lower is faster). Repeated runs
-vary by up to about 10%.
+Local medians of five alternating runs on a Ryzen 7 3700X, Linux/amd64,
+Go 1.27.5, with CGO disabled and default GC settings. The baseline is
+the original fast port (`d9611ee`). Both builds used the same benchmark
+functions. Treat differences of a few percent as inconclusive.
 
-| benchmark          |      C |    1:1 port | idiomatic API | this branch |
-| ------------------ | -----: | ----------: | ------------: | ----------: |
-| fib                | 0.182s |  2.08x |  2.05x | 1.01x |
-| for                | 0.073s |  4.32x |  3.91x | 2.31x |
-| method_call        | 0.098s |  1.91x |  1.96x | 1.07x |
-| delta_blue         | 0.102s |  1.91x |  2.00x | 1.02x |
-| binary_trees       | 0.192s |  1.77x |  1.76x | 1.30x |
-| binary_trees_gc    | 0.775s |  1.48x |  1.49x | 0.32x |
-| fibers             | 0.037s |  1.99x |  2.06x | 1.65x |
-| map_numeric        | 1.003s |  1.89x |  1.89x | 1.25x |
-| map_string         | 0.124s |  1.83x |  1.82x | 1.36x |
-| string_equals      | 0.164s |  2.08x |  2.05x | 0.97x |
-| api_call           | 0.049s |  1.77x |  1.78x | 1.00x |
-| api_foreign_method | 0.311s |  1.66x |  1.66x | 1.19x |
+| Workload | Baseline | Optimized | Allocated bytes before → after |
+| --- | ---: | ---: | ---: |
+| `Handle.Call` with two integers | 539 ns | 195 ns | 360 → 8 |
+| Create and free a VM | 701 µs | 515 µs | 1.74 MB → 0.51 MB |
+| `binary_trees` | 287 ms | 265 ms | 150 MB → 128 MB |
+| `binary_trees_gc` | 289 ms | 266 ms | 150 MB → 128 MB |
+| `delta_blue` | 127 ms | 126 ms | 13.2 MB → 11.2 MB |
+| `fib` | 227 ms | 180 ms | 1.81 MB → 0.54 MB |
+| `fibers` | 70.5 ms | 58.7 ms | 56.4 MB → 46.3 MB |
+| `for` | 74.3 ms | 65.3 ms | 35.3 MB → 17.3 MB |
+| `map_numeric` | 1,177 ms | 296 ms | 404 MB → 67.6 MB |
+| `map_string` | 186 ms | 129 ms | 77.9 MB → 46.2 MB |
+| `method_call` | 125 ms | 118 ms | 1.91 MB → 0.58 MB |
+| `string_equals` | 201 ms | 173 ms | 1.78 MB → 0.53 MB |
 
-`binary_trees_gc` calls `System.gc()` 3000 times. C walks and frees the heap
-each time; this branch has no foreign objects to finalize there, so it
-skips the walk (Go frees memory on its own schedule). It is not a
-like-for-like comparison. `for` is dominated by Go's garbage collector (see
-above: about 0.85x C with `GOGC=off`).
+Script timings include VM startup, compilation, execution and cleanup. The
+call benchmark reuses a handle. Allocated bytes are cumulative per operation.
+The `api_` scripts require the test runner's foreign classes and are
+excluded from `BenchmarkScripts`.
 
+```sh
+go test -run '^$' -bench Scripts -benchtime=1x -benchmem -count=5 ./internal/vm
+go test -run '^$' -bench 'NewVM|HandleCall' -benchtime=300ms -benchmem -count=5 . ./internal/vm
+go test -tags wren_checked ./...
+go test -tags wren_checked -run '^$' -fuzz FuzzCollections -fuzztime=30s ./internal/vm
+```

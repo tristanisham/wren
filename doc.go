@@ -77,9 +77,7 @@
 //
 // # Implementation
 //
-// The compiler, interpreter and core library are a function-for-function
-// port of the C implementation of Wren 0.4.0 (in internal/vm) and pass its
-// whole test suite with identical output. The math functions follow
-// glibc's results, which is what the C implementation prints on Linux (see
-// GO.md for the exceptions). Memory is managed by the Go garbage collector.
+// The pure Go engine targets Wren 0.4.0. Go manages memory and the VM
+// tracks foreign objects with finalizers. See GO.md for compatibility
+// details and performance measurements.
 package wren

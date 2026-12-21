@@ -5,11 +5,11 @@ This contains the automated validation suite for the VM and built-in libraries.
   of Wren itself.
 
 * `core/` - Tests for the built in core library, mainly methods on the core
-  classes. If a bug is in `wren_core.c` or `wren_value.c`, it will most likely
+  classes. If a bug is in `internal/vm/core.go` or `internal/vm/value.go`, it will most likely
   break one of these tests.
 
 * `language/` - Tests of the language itself, its grammar and runtime
-  semantics. If a bug is in `wren_compiler.c` or `wren_vm.c`, it will most
+  semantics. If a bug is in `internal/vm/compiler.go` or `internal/vm/vm.go`, it will most
   likely break one of these tests. This includes tests for the syntax for the
   literal forms of the core classes.
 
