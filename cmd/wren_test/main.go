@@ -35,6 +35,9 @@ func exit(code int) {
 func printf(format string, args ...any) { fmt.Fprintf(stdout, format, args...) }
 
 // Path helpers --------------------------------------------------------------
+//
+// Paths here are module names and file paths with "/" separators. They are
+// handled as Go strings: no terminator, no fixed limit on components.
 
 type pathType int
 
@@ -44,163 +47,84 @@ const (
 	pathTypeSimple
 )
 
-const maxComponents = 256
-
-func isSeparator(c byte) bool { return c == '/' }
-
-// at returns path[i], or 0 past the end, like reading a C string.
-func at(path string, i int) byte {
-	if i < len(path) {
-		return path[i]
-	}
-	return 0
-}
-
-// absolutePrefixLength gets the length of the prefix of path that defines
-// its absolute root. Returns 1 for the leading "/". If the path is not
-// absolute, returns 0.
-func absolutePrefixLength(path string) int {
-	if isSeparator(at(path, 0)) {
-		return 1
-	}
-	return 0
-}
-
+// getPathType says whether path is absolute ("/..."), explicitly relative
+// ("./..." or "../...") or a simple (logical) name.
 func getPathType(path string) pathType {
-	if absolutePrefixLength(path) > 0 {
+	switch {
+	case strings.HasPrefix(path, "/"):
 		return pathTypeAbsolute
-	}
-
-	// See if it must be relative.
-	if (at(path, 0) == '.' && isSeparator(at(path, 1))) ||
-		(at(path, 0) == '.' && at(path, 1) == '.' && isSeparator(at(path, 2))) {
+	case strings.HasPrefix(path, "./"), strings.HasPrefix(path, "../"):
 		return pathTypeRelative
 	}
-
-	// Otherwise, we don't know.
 	return pathTypeSimple
 }
 
+// pathDirName returns path up to its last separator, or "" if it has none.
 func pathDirName(path string) string {
-	// Find the last path separator.
-	for i := len(path) - 1; i >= 0; i-- {
-		if isSeparator(path[i]) {
-			return path[:i]
-		}
+	if i := strings.LastIndexByte(path, '/'); i >= 0 {
+		return path[:i]
 	}
-
-	// If we got here, there was no separator so it must be a single
-	// component.
 	return ""
 }
 
+// pathRemoveExtension cuts the last component at its first ".", so
+// "a/b.c.wren" becomes "a/b", as the C runner does.
 func pathRemoveExtension(path string) string {
-	for i := len(path) - 1; i >= 0; i-- {
-		// If we hit a path separator before finding the extension, then the
-		// last component doesn't have one.
-		if isSeparator(path[i]) {
-			return path
-		}
-
-		if path[i] == '.' {
-			path = path[:i]
-		}
+	last := strings.LastIndexByte(path, '/') + 1
+	if i := strings.IndexByte(path[last:], '.'); i >= 0 {
+		return path[:last+i]
 	}
 	return path
 }
 
+// pathJoin appends s to path with one separator between them.
 func pathJoin(path, s string) string {
-	if len(path) > 0 && !isSeparator(path[len(path)-1]) {
+	if path != "" && !strings.HasSuffix(path, "/") {
 		path += "/"
 	}
 	return path + s
 }
 
+// pathNormalize removes empty and "." components and resolves ".." where it
+// can. It keeps the path's kind: an absolute path keeps its leading "/", a
+// path starting "./" keeps it, and ".." components that can't be resolved
+// stay at the front. An empty result is ".".
 func pathNormalize(path string) string {
-	// Split the path into components.
 	var components []string
-
-	// Split into parts and handle "." and "..".
 	leadingDoubles := 0
-	start, end := 0, 0
-	for {
-		if at(path, end) == 0 || isSeparator(at(path, end)) {
-			// Add the current component.
-			if start != end {
-				component := path[start:end]
-				if component == "." {
-					// Skip "." components.
-				} else if component == ".." {
-					// Walk out of directories on "..".
-					if len(components) > 0 {
-						// Discard the previous component.
-						components = components[:len(components)-1]
-					} else {
-						// Can't back out any further, so preserve the "..".
-						leadingDoubles++
-					}
-				} else {
-					if len(components) >= maxComponents {
-						fmt.Fprintf(os.Stderr, "Path cannot have more than %d path components.\n", maxComponents)
-						exit(1)
-					}
-					components = append(components, component)
-				}
+	for _, c := range strings.Split(path, "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			if len(components) > 0 {
+				components = components[:len(components)-1]
+			} else {
+				leadingDoubles++
 			}
-
-			// Skip over separators.
-			for at(path, end) != 0 && isSeparator(at(path, end)) {
-				end++
-			}
-
-			start = end
-			if at(path, end) == 0 {
-				break
-			}
+		default:
+			components = append(components, c)
 		}
-
-		end++
 	}
 
-	// Preserve the path type. We don't want to turn, say, "./foo" into "foo"
-	// because that changes the semantics of how that path is handled when
-	// used as an import string.
-	needsSeparator := false
-
-	var result strings.Builder
-	prefixLength := absolutePrefixLength(path)
-	if prefixLength > 0 {
-		// It's an absolute path, so preserve the absolute prefix.
-		result.WriteString(path[:prefixLength])
-	} else if leadingDoubles > 0 {
-		// Add any leading "..".
-		for i := 0; i < leadingDoubles; i++ {
-			if needsSeparator {
-				result.WriteByte('/')
-			}
-			result.WriteString("..")
-			needsSeparator = true
+	var parts []string
+	prefix := ""
+	switch {
+	case strings.HasPrefix(path, "/"):
+		prefix = "/"
+	case leadingDoubles > 0:
+		for range leadingDoubles {
+			parts = append(parts, "..")
 		}
-	} else if at(path, 0) == '.' && isSeparator(at(path, 1)) {
-		// Preserve a leading "./", since we use that to distinguish relative
-		// from logical imports.
-		result.WriteByte('.')
-		needsSeparator = true
+	case strings.HasPrefix(path, "./"):
+		// Keep "./": it tells relative imports from logical ones.
+		parts = append(parts, ".")
 	}
+	parts = append(parts, components...)
 
-	for _, component := range components {
-		if needsSeparator {
-			result.WriteByte('/')
-		}
-		result.WriteString(component)
-		needsSeparator = true
+	if result := prefix + strings.Join(parts, "/"); result != "" {
+		return result
 	}
-
-	if result.Len() == 0 {
-		result.WriteByte('.')
-	}
-
-	return result.String()
+	return "."
 }
 
 // File helpers --------------------------------------------------------------
