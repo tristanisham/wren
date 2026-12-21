@@ -1064,7 +1064,10 @@ func (vm *VM) compileSource(module *string, source string, isExpression, printEr
 		nameValue = newStringVal(vm, cString(*module))
 	}
 
-	return vm.compileInModule(nameValue, cString(source), isExpression, printErrors)
+	// The source is not cut at a NUL byte: the lexer stops at one, as C's
+	// does, except after an unterminated raw string, where C's lexer steps
+	// over it and goes on reading the bytes after it.
+	return vm.compileInModule(nameValue, source, isExpression, printErrors)
 }
 
 // findVariable returns the value of the module-level variable named name in
